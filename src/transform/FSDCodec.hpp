@@ -50,9 +50,20 @@ namespace kanzi {
        static const byte DELTA_CODING;
        static const byte XOR_CODING;
        static const int8 ZIGZAG2[256];
+       static const uint64 SWAR_MASK_01;
+       static const uint64 SWAR_MASK_7F;
+       static const uint64 SWAR_MASK_80;
 
        Context* _pCtx;
 
+       static uint8 zigzagByte(byte cur, byte prev);
+       static uint64 zigzagSwar64(uint64 a, uint64 b);
+       static uint64 unzigzagSwar64(uint64 v);
+       static uint64 addBytesSwar64(uint64 a, uint64 b);
+       static void sampleHistograms(const byte src[], int count10, int count5, uint histo[7][256]);
+       static void forwardBucketed(const byte src[], byte dst[], int srcEnd, int dist, int& dstIdx);
+       static bool inverseLegacy(const byte src[], byte dst[], int srcEnd, int dstEnd,
+                                 int dist, byte mode, int& srcIdx, int& dstIdx);
    };
 }
 #endif
