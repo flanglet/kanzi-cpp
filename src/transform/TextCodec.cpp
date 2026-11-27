@@ -13,11 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include "TextCodec.hpp"
 #include "../Global.hpp"
 #include "../Magic.hpp"
+#include "../util/strings.hpp"
 
 using namespace kanzi;
 using namespace std;
@@ -44,7 +46,7 @@ const int TextCodec::THRESHOLD1 = 128;
 const int TextCodec::THRESHOLD2 = TextCodec::THRESHOLD1 * TextCodec::THRESHOLD1;
 const int TextCodec::THRESHOLD3 = 64;
 const int TextCodec::THRESHOLD4 = TextCodec::THRESHOLD3 * 128;
-const int TextCodec::LOG_HASHES_SIZE = 24; // 16 MB
+const int TextCodec::LOG_HASHES_SIZE = 13; // 32 KB
 const kanzi::byte TextCodec::MASK_NOT_TEXT = kanzi::byte(0x80);
 const kanzi::byte TextCodec::MASK_CRLF = kanzi::byte(0x40);
 const kanzi::byte TextCodec::MASK_XML_HTML = kanzi::byte(0x20);
@@ -498,6 +500,10 @@ bool TextCodec::forward(SliceArray<byte>& input, SliceArray<byte>& output, int c
     if (input._array == output._array)
         return false;
 
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
+        return false;
+
     const int dstIdx = output._index;
     const bool res = _delegate->forward(input, output, count);
 
@@ -528,7 +534,7 @@ bool TextCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int c
     if (input._array == output._array)
         return false;
 
-    if ((count < 2) || (input._index + count > input._length))
+    if ((count < 2) || (count > input._length - input._index))
         return false;
 
     // Since bsVersion 7, the transform header stores which TextCodec variant
@@ -545,6 +551,7 @@ TextCodec1::TextCodec1()
 {
     _logHashSize = TextCodec::LOG_HASHES_SIZE;
     _dictSize = 1 << 13;
+    _dictCapacity = 0;
     _dictMap = nullptr;
     _dictList = nullptr;
     _hashMask = (1 << _logHashSize) - 1;
@@ -559,9 +566,12 @@ TextCodec1::TextCodec1(Context& ctx)
 {
     // Actual block size
     const int blockSize = ctx.getInt("blockSize", 0);
-    const int log = blockSize >= 8 ? max(min(Global::log2(uint32(blockSize / 8)), 26), 13) : 13;
-    _logHashSize = ctx.getString("entropy") == "TPAQX" ? log + 1 : log;
+    const int log = blockSize >= 8 ? max(min(Global::log2(uint32(blockSize / 8)), 26), TextCodec::LOG_HASHES_SIZE) : TextCodec::LOG_HASHES_SIZE;
+    string entropyType = ctx.getString("entropy");
+    transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
+    _logHashSize = (entropyType == "TPAQX") ? log + 1 : log;
     _dictSize = 1 << 13;
+    _dictCapacity = 0;
     _dictMap = nullptr;
     _dictList = nullptr;
     _hashMask = (1 << _logHashSize) - 1;
@@ -575,7 +585,6 @@ TextCodec1::TextCodec1(Context& ctx)
 void TextCodec1::reset(int count)
 {
     // Select an appropriate initial dictionary size
-    const int allocatedSize = _dictSize;
     const int log = count < 1024 ? 13 : max(min(Global::log2(uint32(count / 128)), 18), 13);
     _dictSize = max(TextCodec::STATIC_DICT_WORDS + 2, 1 << log);
     const int mapSize = 1 << _logHashSize;
@@ -586,10 +595,11 @@ void TextCodec1::reset(int count)
     for (int i = 0; i < mapSize; i++)
         _dictMap[i] = 0;
 
-    if ((_dictList == nullptr) || (allocatedSize < _dictSize)) {
+    if ((_dictList == nullptr) || (_dictCapacity < _dictSize)) {
         DictEntry* newDict = new DictEntry[_dictSize];
         delete[] _dictList;
         _dictList = newDict;
+        _dictCapacity = _dictSize;
 #if __cplusplus >= 201103L
         memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
 #else
@@ -614,7 +624,8 @@ void TextCodec1::reset(int count)
 
 bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int count)
 {
-    if (output._length - output._index < getMaxEncodedLength(count))
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
         return false;
 
     const byte* src = &input._array[input._index];
@@ -777,8 +788,11 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         res &= (srcIdx == srcEnd);
     }
 
-    output._index += dstIdx;
-    input._index += srcIdx;
+    if (res == true) {
+        output._index += dstIdx;
+        input._index += srcIdx;
+    }
+
     return res;
 }
 
@@ -787,21 +801,25 @@ bool TextCodec1::expandDictionary()
     if (_dictSize >= TextCodec::MAX_DICT_SIZE)
         return false;
 
-    DictEntry* newDict = new DictEntry[_dictSize * 2];
-    memcpy(static_cast<void*>(&newDict[0]), &_dictList[0], sizeof(DictEntry) * _dictSize);
+    const int newDictSize = _dictSize << 1;
 
-    for (int i = _dictSize; i < _dictSize * 2; i++)
-        newDict[i] = DictEntry(nullptr, 0, i);
+    if (_dictCapacity < newDictSize) {
+        DictEntry* newDict = new DictEntry[newDictSize];
+        memcpy(static_cast<void*>(&newDict[0]), &_dictList[0], sizeof(DictEntry) * _dictSize);
+        delete[] _dictList;
+        _dictList = newDict;
+        _dictCapacity = newDictSize;
+    }
 
-    delete[] _dictList;
-    _dictList = newDict;
+    for (int i = _dictSize; i < newDictSize; i++)
+        _dictList[i] = DictEntry(nullptr, 0, i);
 
     // Rebuild map in the same order after dictionary growth.
     for (int i = 0; i < _dictSize; i++) {
         _dictMap[_dictList[i]._hash & _hashMask] = uint32(i + 1);
     }
 
-    _dictSize <<= 1;
+    _dictSize = newDictSize;
     return true;
 }
 
@@ -884,10 +902,11 @@ int TextCodec1::emitWordIndex(byte dst[], int val)
 
 bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int count)
 {
-    if ((count < 2) || (input._index + count > input._length))
+    if ((count < 2) || (count > input._length - input._index))
        return false;
 
-    reset(output._length);
+    const int dstEnd = output._length - output._index;
+    reset(dstEnd);
     const byte* src = &input._array[input._index];
     byte* dst = &output._array[output._index];
     _isCRLF = int(src[0] & TextCodec::MASK_CRLF) != 0;
@@ -895,9 +914,9 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
     int srcIdx = 1;
     int dstIdx = 0;
     const int srcEnd = count;
-    const int dstEnd = output._length - output._index;
     int delimAnchor = TextCodec::isText(src[srcIdx]) ? srcIdx - 1 : srcIdx; // previous delimiter
     int words = _staticDictSize;
+    int maxWords = _staticDictSize;
     bool wordRun = false;
     bool res = true;
 
@@ -949,6 +968,7 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
                         _dictMap[h1 & _hashMask] = uint32(words + 1);
                         words++;
+                        maxWords = max(maxWords, words);
 
                         // Dictionary full ? Expand or reset index to end of static dictionary
                         if (words >= _dictSize) {
@@ -993,7 +1013,7 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
                     idx = ((idx & 0x7F) << 7) | idx2;
                 }
 
-                if (KANZI_UNLIKELY(idx >= _dictSize)) {
+                if (KANZI_UNLIKELY(idx >= maxWords)) {
                     res = false;
                     break;
                 }
@@ -1053,43 +1073,51 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
         }
     }
 
-    output._index += dstIdx;
-    input._index += srcIdx;
-    return (res == true) && (srcIdx == srcEnd);
+    res &= (srcIdx == srcEnd);
+
+    if (res == true) {
+        output._index += dstIdx;
+        input._index += srcIdx;
+    }
+
+    return res;
 }
 
 TextCodec2::TextCodec2()
 {
     _logHashSize = TextCodec::LOG_HASHES_SIZE;
     _dictSize = 1 << 13;
+    _dictCapacity = 0;
     _dictMap = nullptr;
     _dictList = nullptr;
     _hashMask = (1 << _logHashSize) - 1;
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
     _pCtx = nullptr;
-    _bsVersion = 6;
+    _bsVersion = 7;
 }
 
 TextCodec2::TextCodec2(Context& ctx)
 {
     const int blockSize = ctx.getInt("blockSize", 0);
-    const int log = blockSize >= 32 ? max(min(Global::log2(uint32(blockSize / 32)), 24), 13) : 13;
-    _logHashSize = ctx.getString("entropy") == "TPAQX" ? log + 1 : log;
+    const int log = blockSize >= 32 ? max(min(Global::log2(uint32(blockSize / 32)), 24), TextCodec::LOG_HASHES_SIZE) : TextCodec::LOG_HASHES_SIZE;
+    string entropyType = ctx.getString("entropy");
+    transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
+    _logHashSize = (entropyType == "TPAQX") ? log + 1 : log;
     _dictSize = 1 << 13;
+    _dictCapacity = 0;
     _dictMap = nullptr;
     _dictList = nullptr;
     _hashMask = (1 << _logHashSize) - 1;
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
     _pCtx = &ctx;
-    _bsVersion = ctx.getInt("bsVersion");
+    _bsVersion = ctx.getInt("bsVersion", 7);
 }
 
 void TextCodec2::reset(int count)
 {
     // Select an appropriate initial dictionary size
-    const int allocatedSize = _dictSize;
     const int log = count < 1024 ? 13 : max(min(Global::log2(uint32(count / 128)), 18), 13);
     _dictSize = max(TextCodec::STATIC_DICT_WORDS, 1 << log);
     const int mapSize = 1 << _logHashSize;
@@ -1100,10 +1128,11 @@ void TextCodec2::reset(int count)
     for (int i = 0; i < mapSize; i++)
         _dictMap[i] = 0;
 
-    if ((_dictList == nullptr) || (allocatedSize < _dictSize)) {
+    if ((_dictList == nullptr) || (_dictCapacity < _dictSize)) {
         DictEntry* newDict = new DictEntry[_dictSize];
         delete[] _dictList;
         _dictList = newDict;
+        _dictCapacity = _dictSize;
 #if __cplusplus >= 201103L
         memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
 #else
@@ -1122,7 +1151,8 @@ void TextCodec2::reset(int count)
 
 bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int count)
 {
-    if (output._length - output._index < getMaxEncodedLength(count))
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
         return false;
 
     const byte* src = &input._array[input._index];
@@ -1287,8 +1317,11 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         res &= (srcIdx == srcEnd);
     }
 
-    output._index += dstIdx;
-    input._index += srcIdx;
+    if (res == true) {
+        output._index += dstIdx;
+        input._index += srcIdx;
+    }
+
     return res;
 }
 
@@ -1297,21 +1330,25 @@ bool TextCodec2::expandDictionary()
     if (_dictSize >= TextCodec::MAX_DICT_SIZE)
         return false;
 
-    DictEntry* newDict = new DictEntry[_dictSize * 2];
-    memcpy(static_cast<void*>(&newDict[0]), &_dictList[0], sizeof(DictEntry) * _dictSize);
+    const int newDictSize = _dictSize << 1;
 
-    for (int i = _dictSize; i < _dictSize * 2; i++)
-        newDict[i] = DictEntry(nullptr, 0, i);
+    if (_dictCapacity < newDictSize) {
+        DictEntry* newDict = new DictEntry[newDictSize];
+        memcpy(static_cast<void*>(&newDict[0]), &_dictList[0], sizeof(DictEntry) * _dictSize);
+        delete[] _dictList;
+        _dictList = newDict;
+        _dictCapacity = newDictSize;
+    }
 
-    delete[] _dictList;
-    _dictList = newDict;
+    for (int i = _dictSize; i < newDictSize; i++)
+        _dictList[i] = DictEntry(nullptr, 0, i);
 
     // Rebuild map in the same order after dictionary growth.
     for (int i = 0; i < _dictSize; i++) {
         _dictMap[_dictList[i]._hash & _hashMask] = uint32(i + 1);
     }
 
-    _dictSize <<= 1;
+    _dictSize = newDictSize;
     return true;
 }
 
@@ -1327,7 +1364,7 @@ int TextCodec2::emitSymbols(const byte src[], byte dst[], const int srcEnd, cons
 
     int dstIdx = 0;
 
-    if (2 * srcEnd < dstEnd) {
+    if (srcEnd < (dstEnd >> 1)) {
         for (int i = 0; i < srcEnd; i++) {
             switch (src[i]) {
             case TextCodec::ESCAPE_TOKEN1:
@@ -1421,10 +1458,11 @@ int TextCodec2::emitWordIndex(kanzi::byte dst[], int wIdx)
 
 bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
 {
-    if ((count < 2) || (input._index + count > input._length))
+    if ((count < 2) || (count > input._length - input._index))
         return false;
 
-    reset(output._length);
+    const int dstEnd = output._length - output._index;
+    reset(dstEnd);
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
     _isCRLF = (src[0] & TextCodec::MASK_CRLF) != kanzi::byte(0);
@@ -1432,9 +1470,9 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     int srcIdx = 1;
     int dstIdx = 0;
     const int srcEnd = count;
-    const int dstEnd = output._length - output._index;
     int delimAnchor = TextCodec::isText(src[srcIdx]) ? srcIdx - 1 : srcIdx; // previous delimiter
     int words = _staticDictSize;
+    int maxWords = _staticDictSize;
     bool wordRun = false;
     bool res = true;
     const bool oldEncoding = _bsVersion < 6;
@@ -1487,6 +1525,7 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
                         _dictMap[h1 & _hashMask] = uint32(words + 1);
                         words++;
+                        maxWords = max(maxWords, words);
 
                         // Dictionary full ? Expand or reset index to end of static dictionary
                         if (words >= _dictSize) {
@@ -1532,7 +1571,7 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                     }
 
                     // Sanity check
-                    if (KANZI_UNLIKELY(idx >= _dictSize)) {
+                    if (KANZI_UNLIKELY(idx >= maxWords)) {
                         res = false;
                         break;
                     }
@@ -1588,12 +1627,12 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                         // multi-byte encodings such as C0 00 or F0 00 00.
                         idx += threeBytes ? V7_INDEX_BASE3 : V7_INDEX_BASE2;
 
-                        if (KANZI_UNLIKELY(idx >= _dictSize)) {
+                        if (KANZI_UNLIKELY(idx >= maxWords)) {
                             res = false;
                             break;
                         }
                     }
-                    else if (KANZI_UNLIKELY(idx > _dictSize)) {
+                    else if (KANZI_UNLIKELY(idx > maxWords)) {
                         // V6 uses the original one-based dictionary index.
                         res = false;
                         break;
@@ -1670,7 +1709,12 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         }
     }
 
-    output._index += dstIdx;
-    input._index += srcIdx;
-    return (res == true) && (srcIdx == srcEnd);
+    res &= (srcIdx == srcEnd);
+
+    if (res == true) {
+        output._index += dstIdx;
+        input._index += srcIdx;
+    }
+
+    return res;
 }
