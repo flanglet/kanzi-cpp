@@ -80,6 +80,7 @@ namespace kanzi {
        byte _escapes[2];
        int _staticDictSize;
        int _dictSize;
+       int _dictCapacity;
        int _logHashSize;
        int _hashMask;
        bool _isCRLF; // EOL = CR + LF
@@ -120,6 +121,7 @@ namespace kanzi {
        DictEntry* _dictList;
        int _staticDictSize;
        int _dictSize;
+       int _dictCapacity;
        int _logHashSize;
        int _hashMask;
        int _bsVersion;
