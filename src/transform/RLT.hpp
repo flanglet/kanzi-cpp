@@ -48,7 +48,7 @@ namespace kanzi
        static const int RUN_LEN_ENCODE2;
        static const int RUN_THRESHOLD;
        static const int MAX_RUN;
-       static const int MAX_RUN4;
+       static const int MAX_RUN8;
        static const int MIN_BLOCK_LENGTH;
        static const byte DEFAULT_ESCAPE;
 

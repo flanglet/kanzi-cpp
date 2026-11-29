@@ -31,7 +31,7 @@ const int RLT::RUN_LEN_ENCODE1 = 224; // used to encode run length
 const int RLT::RUN_LEN_ENCODE2 = (255 - RUN_LEN_ENCODE1) << 8; // used to encode run length
 const int RLT::RUN_THRESHOLD = 3;
 const int RLT::MAX_RUN = 0xFFFF + RUN_LEN_ENCODE2 + RUN_THRESHOLD - 1;
-const int RLT::MAX_RUN4 = MAX_RUN - 4;
+const int RLT::MAX_RUN8 = MAX_RUN - 8;
 const int RLT::MIN_BLOCK_LENGTH = 16;
 const kanzi::byte RLT::DEFAULT_ESCAPE = kanzi::byte(0xFB);
 
@@ -56,7 +56,7 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
     Global::DataType dt = Global::UNDEFINED;
-    bool findBestEscape = true;
+    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQ/TPAQX
 
     if (_pCtx != nullptr) {
         dt = (Global::DataType) _pCtx->getInt("dataType", Global::UNDEFINED);
@@ -67,149 +67,248 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         std::string entropyType = _pCtx->getString("entropy");
         transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
 
-        // Fast track if fast entropy coder is used
-        if ((entropyType == "NONE") || (entropyType == "ANS0") ||
-            (entropyType == "HUFFMAN") || (entropyType == "RANGE"))
-            findBestEscape = false;
+        if ((entropyType == "TPAQ") || (entropyType == "TPAQX"))
+            minRun = RUN_THRESHOLD + 1;
     }
 
-    kanzi::byte escape = DEFAULT_ESCAPE;
+    uint freqs[256] = { 0 };
+    Global::computeHistogram(&src[0], count, freqs);
 
-    if (findBestEscape == true) {
-        uint freqs[256] = { 0 };
-        Global::computeHistogram(&src[0], count, freqs);
+    if (dt == Global::UNDEFINED) {
+        dt = Global::detectSimpleType(count, freqs);
 
-        if (dt == Global::UNDEFINED) {
-            dt = Global::detectSimpleType(count, freqs);
+        if ((_pCtx != nullptr) && (dt != Global::UNDEFINED))
+            _pCtx->putInt("dataType", dt);
 
-            if ((_pCtx != nullptr) && (dt != Global::UNDEFINED))
-                _pCtx->putInt("dataType", dt);
+        if ((dt == Global::DNA) || (dt == Global::BASE64) || (dt == Global::UTF8))
+            return false;
+    }
 
-            if ((dt == Global::DNA) || (dt == Global::BASE64) || (dt == Global::UTF8))
-                return false;
-        }
+    int minIdx = 0;
 
-        int minIdx = 0;
+    if (freqs[minIdx] > 0) {
+        for (int i = 1; i < 256; i++) {
+            if (freqs[i] < freqs[minIdx]) {
+                minIdx = i;
 
-        if (freqs[minIdx] > 0) {
-            for (int i = 1; i < 256; i++) {
-                if (freqs[i] < freqs[minIdx]) {
-                    minIdx = i;
-
-                    if (freqs[i] == 0)
-                        break;
-                }
+                if (freqs[i] == 0)
+                    break;
             }
         }
-
-        escape = kanzi::byte(minIdx);
     }
+
+    const kanzi::byte escape = kanzi::byte(minIdx);
+    const bool hasEscape = (freqs[minIdx] > 0);
 
     int srcIdx = 0;
     int dstIdx = 0;
     const int srcEnd = count;
-    const int srcEnd4 = srcEnd - 4;
-    const int dstEnd = output._length;
+    const int srcEnd8 = srcEnd - 8;
+    const int dstEnd = output._length - output._index;
     bool res = true;
-    int run = 0;
-    kanzi::byte prev = src[srcIdx++];
     dst[dstIdx++] = escape;
-    dst[dstIdx++] = prev;
 
-    if (prev == escape)
-        dst[dstIdx++] = kanzi::byte(0);
+    const uint64 MASK_01_6 = (uint64(0x00000101u) << 32) | uint64(0x01010101u);
+    const uint64 MASK_80_6 = (uint64(0x00008080u) << 32) | uint64(0x80808080u);
+    const uint64 MASK_01_8 = (uint64(0x01010101u) << 32) | uint64(0x01010101u);
+    const uint64 escMask = MASK_01_6 * uint64(uint8(escape));
+    const uint64 runMask = (minRun == 5) ? uint64(0xFFFFFFFFu) : uint64(0x00FFFFFFu);
 
-    // Main loop
-    while (true) {
-        if (prev == src[srcIdx]) {
-            const uint32 v = 0x01010101u * uint32(prev);
-            const uint32 diff = uint32(LittleEndian::readInt32(&src[srcIdx])) ^ v;
+    // Main loop: load 8 bytes at a time and test whether the leading minRun bytes
+    // are identical ((d1 & runMask) == 0). If not, copy 6 literal bytes at once
+    // whenever the 6 leading positions contain no 3-byte repeat and no escape byte.
+    if (hasEscape == false) {
+        while (srcIdx < srcEnd8) {
+            const uint64 x = uint64(LittleEndian::readLong64(&src[srcIdx]));
+            const uint64 d1 = x ^ (x >> 8);
 
-            if (diff == 0) {
-                srcIdx += 4; run += 4;
+            if ((d1 & runMask) != 0) {
+                const uint64 d2 = d1 | (d1 >> 8);
+                const uint64 z = ((d2 - MASK_01_6) & ~d2) & MASK_80_6;
 
-                if ((run < MAX_RUN4) && (srcIdx < srcEnd4))
+                if ((z == 0) && (dstIdx + 8 <= dstEnd)) {
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(x));
+                    srcIdx += 6;
+                    dstIdx += 6;
                     continue;
+                }
+
+                if (dstIdx >= dstEnd) {
+                    res = false;
+                    break;
+                }
+
+                dst[dstIdx++] = kanzi::byte(x & 0xFF);
+                srcIdx++;
+                continue;
+            }
+
+            const kanzi::byte cur = kanzi::byte(x & 0xFF);
+            const uint64 v64 = MASK_01_8 * uint64(uint8(cur));
+            const uint64 diff0 = x ^ v64;
+            int run;
+
+            if (diff0 != 0) {
+                run = Global::trailingZeros(diff0) >> 3;
+                srcIdx += run;
             }
             else {
-                const int n = Global::trailingZeros(diff) >> 3;
-                srcIdx += n;
-                run += n;
-            }
-        }
+                run = 8;
+                srcIdx += 8;
 
-        if (run > RUN_THRESHOLD) {
+                while ((run < MAX_RUN8) && (srcIdx <= srcEnd8)) {
+                    const uint64 diff = uint64(LittleEndian::readLong64(&src[srcIdx])) ^ v64;
+
+                    if (diff == 0) {
+                        srcIdx += 8;
+                        run += 8;
+                    }
+                    else {
+                        const int n = Global::trailingZeros(diff) >> 3;
+                        srcIdx += n;
+                        run += n;
+                        break;
+                    }
+                }
+
+                while ((run < MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+                    srcIdx++;
+                    run++;
+                }
+            }
+
             if (dstIdx + 6 >= dstEnd) {
                 res = false;
                 break;
             }
 
-            dstIdx += emitRunLength(&dst[dstIdx], run, escape, prev);
+            dstIdx += emitRunLength(&dst[dstIdx], run, escape, cur);
         }
-        else if (prev != escape) {
-            if (dstIdx + run >= dstEnd) {
-               res = false;
-               break;
+    }
+    else {
+        while (srcIdx < srcEnd8) {
+            const uint64 x = uint64(LittleEndian::readLong64(&src[srcIdx]));
+            const uint64 d1 = x ^ (x >> 8);
+
+            if ((d1 & runMask) != 0) {
+                const uint64 d2 = d1 | (d1 >> 8);
+                const uint64 e = x ^ escMask;
+                const uint64 z = (((d2 - MASK_01_6) & ~d2) | ((e - MASK_01_6) & ~e)) & MASK_80_6;
+
+                if ((z == 0) && (dstIdx + 8 <= dstEnd)) {
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(x));
+                    srcIdx += 6;
+                    dstIdx += 6;
+                    continue;
+                }
+
+                const kanzi::byte cur = kanzi::byte(x & 0xFF);
+
+                if (cur != escape) {
+                    if (dstIdx >= dstEnd) {
+                        res = false;
+                        break;
+                    }
+
+                    dst[dstIdx++] = cur;
+                    srcIdx++;
+                }
+                else {
+                    if (dstIdx + 2 >= dstEnd) {
+                        res = false;
+                        break;
+                    }
+
+                    dst[dstIdx++] = escape;
+                    dst[dstIdx++] = kanzi::byte(0);
+                    srcIdx++;
+                }
+
+                continue;
             }
 
-            if (run-- > 0)
-               dst[dstIdx++] = prev;
+            const kanzi::byte cur = kanzi::byte(x & 0xFF);
+            const uint64 v64 = MASK_01_8 * uint64(uint8(cur));
+            const uint64 diff0 = x ^ v64;
+            int run;
 
-            while (run-- > 0)
-               dst[dstIdx++] = prev;
-        }
-        else { // escape literal
-            if (dstIdx + (2 * run) >= dstEnd) {
-               res = false;
-               break;
+            if (diff0 != 0) {
+                run = Global::trailingZeros(diff0) >> 3;
+                srcIdx += run;
+            }
+            else {
+                run = 8;
+                srcIdx += 8;
+
+                while ((run < MAX_RUN8) && (srcIdx <= srcEnd8)) {
+                    const uint64 diff = uint64(LittleEndian::readLong64(&src[srcIdx])) ^ v64;
+
+                    if (diff == 0) {
+                        srcIdx += 8;
+                        run += 8;
+                    }
+                    else {
+                        const int n = Global::trailingZeros(diff) >> 3;
+                        srcIdx += n;
+                        run += n;
+                        break;
+                    }
+                }
+
+                while ((run < MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+                    srcIdx++;
+                    run++;
+                }
             }
 
-            while (run-- > 0) {
-               dst[dstIdx++] = escape;
-               dst[dstIdx++] = kanzi::byte(0);
+            if (dstIdx + 6 >= dstEnd) {
+                res = false;
+                break;
             }
+
+            dstIdx += emitRunLength(&dst[dstIdx], run, escape, cur);
         }
-
-        prev = src[srcIdx];
-        srcIdx++;
-        run = 1;
-
-        if (srcIdx >= srcEnd4)
-            break;
     }
 
     if (res == true) {
-        // run == 1
-        if (prev != escape) {
-            if (dstIdx + run < dstEnd) {
-               while (run-- > 0)
-                  dst[dstIdx++] = prev;
-            }
-        }
-        else { // escape literal
-            if (dstIdx + (2 * run) < dstEnd) {
-               while (run-- > 0) {
-                  dst[dstIdx++] = escape;
-                  dst[dstIdx++] = kanzi::byte(0);
-               }
-            }
-        }
-
         // Emit the last few bytes
-        while ((srcIdx < srcEnd) && (dstIdx < dstEnd)) {
-            if (src[srcIdx] == escape) {
-               if (dstIdx + 2 >= dstEnd) {
-                  res = false;
-                  break;
-               }
+        while (srcIdx < srcEnd) {
+            const kanzi::byte cur = src[srcIdx++];
+            int run = 1;
 
-               dst[dstIdx++] = escape;
-               dst[dstIdx++] = kanzi::byte(0);
-               srcIdx++;
-               continue;
+            while ((srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+                srcIdx++;
+                run++;
             }
 
-            dst[dstIdx++] = src[srcIdx++];
+            if (run >= minRun) {
+                if (dstIdx + 6 >= dstEnd) {
+                    res = false;
+                    break;
+                }
+
+                dstIdx += emitRunLength(&dst[dstIdx], run, escape, cur);
+            }
+            else if (cur != escape) {
+                if (dstIdx + run >= dstEnd) {
+                    res = false;
+                    break;
+                }
+
+                while (run-- > 0)
+                    dst[dstIdx++] = cur;
+            }
+            else {
+                if (dstIdx + (2 * run) >= dstEnd) {
+                    res = false;
+                    break;
+                }
+
+                while (run-- > 0) {
+                    dst[dstIdx++] = escape;
+                    dst[dstIdx++] = kanzi::byte(0);
+                }
+            }
         }
 
         res &= (srcIdx == srcEnd);
@@ -217,7 +316,8 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
     input._index += srcIdx;
     output._index += dstIdx;
-    return res && (dstIdx < srcIdx);
+    const int maxDst = (srcIdx >= 1024) ? (srcIdx - (srcIdx >> 10)) : srcIdx;
+    return res && (dstIdx < maxDst);
 }
 
 int RLT::emitRunLength(kanzi::byte dst[], int run, kanzi::byte escape, kanzi::byte val) {
