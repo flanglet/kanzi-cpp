@@ -211,10 +211,11 @@ int EntropyUtils::normalizeFrequencies(uint freqs[], uint alphabet[], int length
         freqs[idxMax] -= uint(errThr);
     }
 
-    // Slow path: spread error across frequencies
+    // Slow path: spread error across largest frequencies first to minimize relative distortion
     const int inc = (delta < 0) ? 1 : -1;
     delta = abs(delta);
-    uint minFreq = 2;
+    const uint floorFreq = (inc == -1) ? 1 : 0;
+    uint minFreq = max(freqs[idxMax] >> 1, uint(2));
 
     while (delta > 0) {
         int adjustments = 0;
@@ -236,13 +237,11 @@ int EntropyUtils::normalizeFrequencies(uint freqs[], uint alphabet[], int length
                 break;
         }
 
-        if (adjustments == 0) {
-            const uint floorFreq = (inc == -1) ? 1 : 0;
-
+        if ((minFreq > floorFreq) || (adjustments == 0)) {
             if (minFreq <= floorFreq)
                 break;
 
-            minFreq--;
+            minFreq = max(minFreq >> 1, floorFreq);
         }
     }
 
