@@ -59,7 +59,7 @@ namespace kanzi {
                 *pptr() = char(c);
                 pbump(1);
             }
-            return c;
+            return traits_type::not_eof(c);
         }
 
         // Called for explicit sync/flush
