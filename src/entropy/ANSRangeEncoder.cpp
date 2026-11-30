@@ -95,22 +95,20 @@ int ANSRangeEncoder::updateFrequencies(uint frequencies[], uint lr)
 
     for (int k = 0; k < endk; k++) {
         uint* f = &frequencies[k * 257];
-        const int alphabetSize = EntropyUtils::normalizeFrequencies(f, curAlphabet, 256, f[256], 1 << lr);
+        int alphabetSize = 0;
 
-        if (alphabetSize > 0) {
-            ANSEncSymbol* symb = &_symbols[k << 8];
-            int sum = 0;
+        if (f[256] > 0) {
+            alphabetSize = EntropyUtils::normalizeFrequencies(f, curAlphabet, 256, f[256], 1 << lr);
 
-            for (int i = 0, count = 0; i < 256; i++) {
-                if (f[i] == 0)
-                    continue;
+            if (alphabetSize > 0) {
+                ANSEncSymbol* symb = &_symbols[k << 8];
+                int sum = 0;
 
-                symb[i].reset(sum, f[i], lr);
-                sum += f[i];
-                count++;
-
-                if (count >= alphabetSize)
-                    break;
+                for (int i = 0; i < alphabetSize; i++) {
+                    const int s = curAlphabet[i];
+                    symb[s].reset(sum, f[s], lr);
+                    sum += f[s];
+                }
             }
         }
 
@@ -218,7 +216,20 @@ void ANSRangeEncoder::encodeChunk(const kanzi::byte block[], int end)
         *p-- = block[i];
 
     if (_order == 0) {
-        for (int i = end4 - 1; i > 0; i -= 4) {
+        int i = end4 - 1;
+
+        for ( ; i >= 7; i -= 8) {
+            st0 = encodeSymbol(p, st0, _symbols[int(block[i])]);
+            st1 = encodeSymbol(p, st1, _symbols[int(block[i - 1])]);
+            st2 = encodeSymbol(p, st2, _symbols[int(block[i - 2])]);
+            st3 = encodeSymbol(p, st3, _symbols[int(block[i - 3])]);
+            st0 = encodeSymbol(p, st0, _symbols[int(block[i - 4])]);
+            st1 = encodeSymbol(p, st1, _symbols[int(block[i - 5])]);
+            st2 = encodeSymbol(p, st2, _symbols[int(block[i - 6])]);
+            st3 = encodeSymbol(p, st3, _symbols[int(block[i - 7])]);
+        }
+
+        for ( ; i > 0; i -= 4) {
             st0 = encodeSymbol(p, st0, _symbols[int(block[i])]);
             st1 = encodeSymbol(p, st1, _symbols[int(block[i - 1])]);
             st2 = encodeSymbol(p, st2, _symbols[int(block[i - 2])]);

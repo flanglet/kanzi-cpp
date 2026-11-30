@@ -18,6 +18,8 @@ limitations under the License.
 #define knz_ANSRangeEncoder
 
 #include "../EntropyEncoder.hpp"
+#include "../Global.hpp"
+#include "../Memory.hpp"
 
 
 // Implementation of an Asymmetric Numeral System encoder.
@@ -33,10 +35,10 @@ namespace kanzi
       void reset(int cumFreq, int freq, uint logRange);
 
       int _xMax; // (Exclusive) upper bound of pre-normalization interval
-      int _bias; // Bias
-      int _cmplFreq; // Complement of frequency: (1 << scale_bits) - freq
-      int _invShift; // Reciprocal shift
-      uint64 _invFreq; // Fixed-point reciprocal frequency
+      uint32 _invFreq; // Fixed-point reciprocal frequency
+      int32 _bias; // Bias
+      uint16 _cmplFreq; // Complement of frequency: (1 << scale_bits) - freq
+      uint16 _invShift; // Reciprocal shift - 32
    };
 
 
@@ -96,22 +98,19 @@ namespace kanzi
          freq = (1 << logRange) - 1;
 
       _xMax = ((ANSRangeEncoder::ANS_TOP >> logRange) << 16) * freq;
-      _cmplFreq = (1 << logRange) - freq;
+      _cmplFreq = uint16((1 << logRange) - freq);
 
       if (freq < 2) {
-         _invFreq = uint64(0xFFFFFFFF);
-         _invShift = 32;
+         _invFreq = uint32(0xFFFFFFFF);
+         _invShift = 0;
          _bias = cumFreq + (1 << logRange) - 1;
       }
       else {
-         int shift = 0;
-
-         while (freq > (1 << shift))
-               shift++;
+         const int shift = Global::_log2(uint32(freq - 1)) + 1;
 
          // Alverson, "Integer Division using reciprocals"
-         _invFreq = (((uint64(1) << (shift + 31)) + freq - 1) / freq) & uint64(0xFFFFFFFF);
-         _invShift = 32 + shift - 1;
+         _invFreq = uint32(((uint64(1) << (shift + 31)) + freq - 1) / freq);
+         _invShift = uint16(shift - 1);
          _bias = cumFreq;
       }
    }
@@ -119,16 +118,15 @@ namespace kanzi
    inline int ANSRangeEncoder::encodeSymbol(byte*& p, int& st, const ANSEncSymbol& sym) const
    {
       const int x = (st >= sym._xMax) ? 1 : 0;
-      *p = byte(st);
-      p -= x;
-      *p = byte(st >> 8);
-      p -= x;
+      BigEndian::writeInt16(p - 1, int16(st));
+      p -= (x + x);
       st >>= (-x & 16);
 
       // Compute next ANS state
       // C(s,x) = M floor(x/q_s) + mod(x,q_s) + b_s where b_s = q_0 + ... + q_{s-1}
       // st = ((st / freq) << lr) + (st % freq) + cumFreq;
-      return st + sym._bias + int((st * sym._invFreq) >> sym._invShift) * sym._cmplFreq;
+      const uint32 q = uint32((uint64(uint32(st)) * uint64(sym._invFreq)) >> 32) >> sym._invShift;
+      return st + sym._bias + int(q) * int(sym._cmplFreq);
    }
 }
 #endif
