@@ -118,6 +118,7 @@ int HuffmanEncoder::updateFrequencies(uint freqs[])
             }
         }
         else {
+            memcpy(ranks, alphabet, size_t(count) * sizeof(uint));
             HuffmanCommon::generateCanonicalCodes(sizes, _codes, ranks, count);
         }
     }
@@ -141,86 +142,96 @@ int HuffmanEncoder::updateFrequencies(uint freqs[])
 
 int HuffmanEncoder::limitCodeLengths(const uint alphabet[], uint freqs[], uint16 sizes[], uint ranks[], int count) const
 {
-    int n = 0;
-    int debt = 0;
+    (void)alphabet;
+    int kSum = 0;
 
-    // Fold over-the-limit sizes, skip at-the-limit sizes => incur bit debt
-    while (sizes[ranks[n]] >= HuffmanCommon::MAX_SYMBOL_SIZE) {
-        debt += (sizes[ranks[n]] - HuffmanCommon::MAX_SYMBOL_SIZE);
-        sizes[ranks[n]] = HuffmanCommon::MAX_SYMBOL_SIZE;
-        n++;
+    // Clamp over-the-limit sizes to MAX_SYMBOL_SIZE and sum Kraft weights in units of 2^-MAX_SYMBOL_SIZE
+    for (int i = 0; i < count; i++) {
+        const uint s = ranks[i];
+
+        if (sizes[s] > HuffmanCommon::MAX_SYMBOL_SIZE)
+            sizes[s] = HuffmanCommon::MAX_SYMBOL_SIZE;
+
+        kSum += (1 << (HuffmanCommon::MAX_SYMBOL_SIZE - sizes[s]));
     }
 
-    if (debt == 0)
+    int debt = kSum - (1 << HuffmanCommon::MAX_SYMBOL_SIZE);
+
+    if (debt <= 0)
         return HuffmanCommon::MAX_SYMBOL_SIZE;
 
-    // Check (up to) 6 levels; one fixed-size bucket per size delta.
-    // The alphabet is capped at 256 symbols, so no allocation is needed here.
-    uint8 v[6][256] = { { 0 } };
-    uint16 vSize[6] = { 0 };
-    uint16 vHead[6] = { 0 };
+    // Repay Kraft excess by lengthening lowest-cost symbols (freqs[s] / 2^idx)
+    while (debt > 0) {
+        int bestI = -1;
+        int bestStep = 0;
+        uint64 bestCost = ~uint64(0);
 
-    while (n < count) {
-        const int idx = HuffmanCommon::MAX_SYMBOL_SIZE - 1 - sizes[ranks[n]];
+        for (int i = 0; i < count; i++) {
+            const uint s = ranks[i];
+            const int idx = HuffmanCommon::MAX_SYMBOL_SIZE - 1 - sizes[s];
 
-        if ((idx > 5) || (debt < (1 << idx)))
+            if (idx < 0)
+                continue;
+
+            const int step = 1 << idx;
+
+            if (step > debt)
+                break;
+
+            const uint64 cost = (uint64(freqs[s]) << (HuffmanCommon::MAX_SYMBOL_SIZE - 1)) >> idx;
+
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestI = i;
+                bestStep = step;
+            }
+        }
+
+        if (bestI >= 0) {
+            sizes[ranks[bestI]]++;
+            debt -= bestStep;
+        }
+        else {
+            for (int i = 0; i < count; i++) {
+                const uint s = ranks[i];
+
+                if (sizes[s] < HuffmanCommon::MAX_SYMBOL_SIZE) {
+                    const int idx = HuffmanCommon::MAX_SYMBOL_SIZE - 1 - sizes[s];
+                    sizes[s]++;
+                    debt -= (1 << idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Reclaim any Kraft surplus (-debt) by shortening the highest-frequency eligible symbols
+    int spare = -debt;
+
+    while (spare > 0) {
+        int bestI = -1;
+        int bestStep = 0;
+
+        for (int i = count - 1; i >= 0; i--) {
+            const uint s = ranks[i];
+
+            if (sizes[s] <= 1)
+                continue;
+
+            const int step = 1 << (HuffmanCommon::MAX_SYMBOL_SIZE - sizes[s]);
+
+            if (step <= spare) {
+                bestI = i;
+                bestStep = step;
+                break;
+            }
+        }
+
+        if (bestI < 0)
             break;
 
-        v[idx][vSize[idx]++] = uint8(n);
-        n++;
-    }
-
-    int idx = 5;
-
-    // Repay bit debt in a "semi optimized" way
-    while ((debt > 0) && (idx >= 0)) {
-        if ((vHead[idx] >= vSize[idx]) || (debt < (1 << idx))) {
-            idx--;
-            continue;
-        }
-
-        // Access element at current head
-        sizes[ranks[v[idx][vHead[idx]]]]++;
-        debt -= (1 << idx);
-
-        // Advance head
-        vHead[idx]++;
-    }
-
-    idx = 0;
-
-    // Adjust if necessary
-    while ((debt > 0) && (idx < 6)) {
-        if (vHead[idx] >= vSize[idx]) {
-            idx++;
-            continue;
-        }
-
-        sizes[ranks[v[idx][vHead[idx]]]]++;
-        debt -= (1 << idx);
-        vHead[idx]++;
-    }
-
-    if (debt > 0) {
-        // Fallback to slow (more accurate) path if fast path failed to repay the debt
-        uint alpha[256] = { 0 };
-        uint f[256];
-        uint totalFreq = 0;
-
-        for (int i = 0; i < count; i++) {
-            f[i] = freqs[alphabet[i]];
-            totalFreq += f[i];
-        }
-
-        // Renormalize to a smaller scale
-        EntropyUtils::normalizeFrequencies(f, alpha, count, totalFreq, HuffmanCommon::MAX_CHUNK_SIZE >> 3);
-
-        for (int i = 0; i < count; i++) {
-            freqs[alphabet[i]] = f[i];
-            ranks[i] = (f[i] << 8) | alphabet[i];
-        }
-
-        return computeCodeLengths(sizes, ranks, count);
+        sizes[ranks[bestI]]--;
+        spare -= bestStep;
     }
 
     return HuffmanCommon::MAX_SYMBOL_SIZE;
@@ -230,19 +241,96 @@ int HuffmanEncoder::limitCodeLengths(const uint alphabet[], uint freqs[], uint16
 // Called only when more than 1 symbol
 int HuffmanEncoder::computeCodeLengths(uint16 sizes[], uint ranks[], int count) const
 {
-    // Sort ranks by increasing freqs (first key) and increasing value (second key)
-    sort(ranks, ranks + count);
-    uint freqs[256] = { 0 };
-    bool valid = true;
+    // Sort ranks by increasing freqs (first key) and increasing value (second key).
+    // Since ranks[] is populated in ascending symbol order and max freq <= 524288,
+    // use a branchless counting/radix sort for count >= 24, or insertion sort for small count.
+    uint freqs[256];
+
+    if (count < 24) {
+        for (int i = 1; i < count; i++) {
+            const uint v = ranks[i];
+            int j = i - 1;
+
+            while ((j >= 0) && (ranks[j] > v)) {
+                ranks[j + 1] = ranks[j];
+                j--;
+            }
+
+            ranks[j + 1] = v;
+        }
+    }
+    else {
+        uint16 c0[256] = { 0 };
+        uint16 c1[256] = { 0 };
+        uint maxF = 0;
+
+        for (int i = 0; i < count; i++) {
+            const uint f = ranks[i] >> 8;
+            maxF |= f;
+            c0[f & 0xFF]++;
+            c1[(f >> 8) & 0xFF]++;
+        }
+
+        uint16 o0 = 0, o1 = 0;
+
+        for (int i = 0; i < 256; i++) {
+            const uint16 n0 = c0[i];
+            c0[i] = o0;
+            o0 += n0;
+            const uint16 n1 = c1[i];
+            c1[i] = o1;
+            o1 += n1;
+        }
+
+        uint tmp[256];
+
+        for (int i = 0; i < count; i++) {
+            const uint r = ranks[i];
+            tmp[c0[(r >> 8) & 0xFF]++] = r;
+        }
+
+        if (maxF < 256) {
+            memcpy(ranks, tmp, size_t(count) * sizeof(uint));
+        }
+        else if (maxF < 65536) {
+            for (int i = 0; i < count; i++) {
+                const uint r = tmp[i];
+                ranks[c1[(r >> 16) & 0xFF]++] = r;
+            }
+        }
+        else {
+            uint16 c2[16] = { 0 };
+
+            for (int i = 0; i < count; i++) {
+                const uint r = tmp[i];
+                c2[(r >> 24) & 0x0F]++;
+                ranks[c1[(r >> 16) & 0xFF]++] = r;
+            }
+
+            uint16 o2 = 0;
+
+            for (int i = 0; i < 16; i++) {
+                const uint16 n2 = c2[i];
+                c2[i] = o2;
+                o2 += n2;
+            }
+
+            for (int i = 0; i < count; i++) {
+                const uint r = ranks[i];
+                tmp[c2[(r >> 24) & 0x0F]++] = r;
+            }
+
+            memcpy(ranks, tmp, size_t(count) * sizeof(uint));
+        }
+    }
+
+    if ((ranks[0] >> 8) == 0)
+        return 0;
 
     for (int i = 0; i < count; i++) {
         freqs[i] = ranks[i] >> 8;
         ranks[i] = ranks[i] & 0xFF;
-        valid &= (freqs[i] != 0);
     }
-
-    if (valid == false)
-        return 0;
 
     // See [In-Place Calculation of Minimum-Redundancy Codes]
     // by Alistair Moffat & Jyrki Katajainen
@@ -447,8 +535,7 @@ void HuffmanEncoder::encodeChunk(const kanzi::byte block[], uint count)
         _bitstream.writeBits(uint64(block[i]), 8);
 }
 
-// Four independent fragments. The first fragment starts with context zero;
-// each other fragment starts with the byte immediately preceding it.
+// Four independent fragments, each starting with context zero.
 // Headers use the same alphabet and canonical lengths as order zero.
 int HuffmanEncoder::encodeOrder1(const kanzi::byte block[], uint blkptr, uint count)
 {
@@ -473,15 +560,26 @@ int HuffmanEncoder::encodeOrder1(const kanzi::byte block[], uint blkptr, uint co
 
         memset(freqs, 0, 256 * 256 * sizeof(uint));
         const uint fragSize = size / 4;
-        Global::computeHistogram(src, int(size), freqs, false, false);
+        Global::computeHistogram(&src[0 * fragSize], int(fragSize), freqs, false, false);
+        Global::computeHistogram(&src[1 * fragSize], int(fragSize), freqs, false, false);
+        Global::computeHistogram(&src[2 * fragSize], int(fragSize), freqs, false, false);
+        Global::computeHistogram(&src[3 * fragSize], int(fragSize), freqs, false, false);
 
         for (uint ctx = 0; ctx < 256; ctx++) {
-            updateFrequencies(&freqs[ctx << 8]);
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-            copy(_codes, _codes + 256, &codes[ctx << 8]);
-#else
+            uint* const f = &freqs[ctx << 8];
+            int count = 0;
+
+            for (int i = 0; i < 256; i++)
+                count += (f[i] != 0);
+
+            if (count == 0) {
+                // FULL_ALPHABET (0) + ALPHABET_0 (1)
+                _bitstream.writeBits(1, 2);
+                continue;
+            }
+
+            updateFrequencies(f);
             memcpy(&codes[ctx << 8], _codes, sizeof(_codes));
-#endif
         }
 
         // At most twelve bits per symbol, plus padding for the final byte.
@@ -498,43 +596,59 @@ int HuffmanEncoder::encodeOrder1(const kanzi::byte block[], uint blkptr, uint co
 
         kanzi::byte* const payload = _buffer;
         uint nbBits[4] = { 0 };
+        const uint start0 = 0 * fragSize;
+        const uint start1 = 1 * fragSize;
+        const uint start2 = 2 * fragSize;
+        const uint start3 = 3 * fragSize;
+        uint prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+        uint64 state0 = 0, state1 = 0, state2 = 0, state3 = 0;
+        uint bits0 = 0, bits1 = 0, bits2 = 0, bits3 = 0;
+        uint pos0 = 0 * stride, pos1 = 1 * stride, pos2 = 2 * stride, pos3 = 3 * stride;
+        const uint fragSize4 = fragSize & ~3U;
+
+        for (uint i = 0; i < fragSize4; i += 4) {
+#define ENCODE_O1_QUAD(base, prev, state, bits, pos) do { \
+                const uint s0 = uint(src[base + i]); \
+                const uint16 c0 = codes[(prev << 8) | s0]; \
+                const uint s1 = uint(src[base + i + 1]); \
+                const uint16 c1 = codes[(s0 << 8) | s1]; \
+                const uint s2 = uint(src[base + i + 2]); \
+                const uint16 c2 = codes[(s1 << 8) | s2]; \
+                const uint s3 = uint(src[base + i + 3]); \
+                const uint16 c3 = codes[(s2 << 8) | s3]; \
+                prev = s3; \
+                const uint l0 = c0 >> 12, l1 = c1 >> 12, l2 = c2 >> 12, l3 = c3 >> 12; \
+                const uint32 p01 = (uint32(c0 & 0x0FFF) << l1) | uint32(c1 & 0x0FFF); \
+                const uint32 p23 = (uint32(c2 & 0x0FFF) << l3) | uint32(c3 & 0x0FFF); \
+                state = (state << (l0 + l1)) | uint64(p01); \
+                state = (state << (l2 + l3)) | uint64(p23); \
+                bits += l0 + l1 + l2 + l3; \
+                BigEndian::writeLong64(&payload[pos], state << (64 - bits)); \
+                pos += bits >> 3; \
+                bits &= 7; \
+            } while (0)
+
+            ENCODE_O1_QUAD(start0, prev0, state0, bits0, pos0);
+            ENCODE_O1_QUAD(start1, prev1, state1, bits1, pos1);
+            ENCODE_O1_QUAD(start2, prev2, state2, bits2, pos2);
+            ENCODE_O1_QUAD(start3, prev3, state3, bits3, pos3);
+#undef ENCODE_O1_QUAD
+        }
+
+        uint prevs[4] = { prev0, prev1, prev2, prev3 };
+        uint64 states[4] = { state0, state1, state2, state3 };
+        uint bitss[4] = { bits0, bits1, bits2, bits3 };
+        uint poss[4] = { pos0, pos1, pos2, pos3 };
 
         for (uint j = 0; j < 4; j++) {
-            uint prev = (j == 0) ? 0 : uint(src[j * fragSize - 1]);
-            uint64 state = 0;
-            uint bits = 0;
-            uint pos = j * stride;
-            const uint start = j * fragSize;
-            const uint end = start + fragSize;
-            const uint end4 = start + (fragSize & ~3);
+            uint prev = prevs[j];
+            uint64 state = states[j];
+            uint bits = bitss[j];
+            uint pos = poss[j];
+            const uint fStart = j * fragSize;
+            const uint fEnd = fStart + fragSize;
 
-            for (uint i = start; i < end4; i += 4) {
-                const uint16 code0 = codes[(prev << 8) | uint(src[i])];
-                const uint codeLen0 = code0 >> 12;
-                prev = uint(src[i]);
-                const uint16 code1 = codes[(prev << 8) | uint(src[i + 1])];
-                const uint codeLen1 = code1 >> 12;
-                prev = uint(src[i + 1]);
-                const uint16 code2 = codes[(prev << 8) | uint(src[i + 2])];
-                const uint codeLen2 = code2 >> 12;
-                prev = uint(src[i + 2]);
-                const uint16 code3 = codes[(prev << 8) | uint(src[i + 3])];
-                const uint codeLen3 = code3 >> 12;
-                prev = uint(src[i + 3]);
-
-                const uint32 pack01 = (uint32(code0 & 0x0FFF) << codeLen1) |
-                    uint32(code1 & 0x0FFF);
-                const uint32 pack23 = (uint32(code2 & 0x0FFF) << codeLen3) |
-                    uint32(code3 & 0x0FFF);
-                state = (state << (codeLen0 + codeLen1)) | uint64(pack01);
-                state = (state << (codeLen2 + codeLen3)) | uint64(pack23);
-                bits += codeLen0 + codeLen1 + codeLen2 + codeLen3;
-                BigEndian::writeLong64(&payload[pos], state << (64 - bits));
-                pos += bits >> 3;
-                bits &= 7;
-            }
-
-            for (uint i = end4; i < end; i++) {
+            for (uint i = fStart + fragSize4; i < fEnd; i++) {
                 const uint16 code = codes[(prev << 8) | uint(src[i])];
                 const uint codeLen = code >> 12;
                 state = (state << codeLen) | uint64(code & 0x0FFF);

@@ -122,31 +122,34 @@ int HuffmanDecoder::readLengths()
 // max(CodeLen) must be <= MAX_SYMBOL_SIZE
 bool HuffmanDecoder::buildDecodingTable(int count)
 {
-    // Initialize table with non zero values.
-    // If the bitstream is altered, the decoder may access these default table values.
-    // The number of consumed bits cannot be 0.
-    memset(_table, 7, sizeof(_table));
-    uint16 length = 0;
+    int prevEnd = 0;
 
     for (int i = 0; i < count; i++) {
         const uint s = _alphabet[i];
-
-        // All DECODING_BATCH_SIZE bit values read from the bit stream and
-        // starting with the same prefix point to symbol s
-        length = max(_sizes[s], length);
-        const int w = 1 << (DECODING_BATCH_SIZE - length);
-        int idx = int(_codes[s]) * w;
+        const uint16 len = _sizes[s];
+        const int shift = DECODING_BATCH_SIZE - len;
+        const int w = 1 << shift;
+        int idx = int(_codes[s]) << shift;
         const int end = idx + w;
 
-        if (end > TABLE_MASK + 1)
+        if ((idx < prevEnd) || (end > TABLE_MASK + 1))
             return false;
 
+        // If the bitstream is altered, fill any unused prefix intervals with non-zero length.
+        if (KANZI_UNLIKELY(idx > prevEnd))
+            memset(&_table[prevEnd], 7, size_t(idx - prevEnd) * sizeof(uint16));
+
         // code -> size, symbol
-        const uint16 val = (uint16(s) << 8) | _sizes[s];
+        const uint16 val = (uint16(s) << 8) | len;
 
         while (idx < end)
             _table[idx++] = val;
+
+        prevEnd = end;
     }
+
+    if (KANZI_UNLIKELY(prevEnd < TABLE_MASK + 1))
+        memset(&_table[prevEnd], 7, size_t(TABLE_MASK + 1 - prevEnd) * sizeof(uint16));
 
     return true;
 }
@@ -494,8 +497,10 @@ int HuffmanDecoder::decodeV5(kanzi::byte block[], uint blkptr, uint count)
 
 int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
 {
-    if (_tablesOrder1 == nullptr)
+    if (_tablesOrder1 == nullptr) {
         _tablesOrder1 = new uint16[256 * (1 << 12)];
+        memset(_tablesOrder1, 0, 256 * (1 << 12) * sizeof(uint16));
+    }
 
     uint16* const tables = _tablesOrder1;
 
@@ -509,11 +514,18 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
             continue;
         }
 
-        memset(tables, 0, 256 * (1 << 12) * sizeof(uint16));
-
         for (uint ctx = 0; ctx < 256; ctx++) {
             const int n = readLengths();
             uint16* table = &tables[ctx << 12];
+
+            if (n == 0) {
+                if (table[0] != 0)
+                    memset(table, 0, (1 << 12) * sizeof(uint16));
+
+                continue;
+            }
+
+            uint prevEnd = 0;
 
             for (int i = 0; i < n; i++) {
                 const uint sym = _alphabet[i];
@@ -521,16 +533,22 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
                 const uint begin = uint(_codes[sym]) << (12 - len);
                 const uint end = begin + (1U << (12 - len));
 
-                if (end > 4096)
+                if ((begin < prevEnd) || (end > 4096))
                     return -1;
 
-                for (uint k = begin; k < end; k++) {
-                    if (table[k] != 0)
-                        return -1;
+                if (begin > prevEnd)
+                    memset(&table[prevEnd], 0, (begin - prevEnd) * sizeof(uint16));
 
-                    table[k] = uint16((sym << 8) | len);
-                }
+                const uint16 val = uint16((sym << 8) | len);
+
+                for (uint k = begin; k < end; k++)
+                    table[k] = val;
+
+                prevEnd = end;
             }
+
+            if (prevEnd < 4096)
+                memset(&table[prevEnd], 0, (4096 - prevEnd) * sizeof(uint16));
         }
 
         const uint fragSize = size / 4;
@@ -545,7 +563,8 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
             nbBits[j] = uint(bits);
         }
 
-        const uint minBufSize = ((fragSize * 12 + 7) >> 3) + HUFFMAN_FRAGMENT_GUARD_BYTES;
+        const uint fragStride = ((fragSize * 12 + 7) >> 3) + HUFFMAN_FRAGMENT_GUARD_BYTES;
+        const uint minBufSize = 4 * fragStride;
 
         if (_bufferSize < minBufSize) {
             kanzi::byte* buffer = new kanzi::byte[minBufSize];
@@ -554,95 +573,94 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
             _bufferSize = minBufSize;
         }
 
-        kanzi::byte* const payload = _buffer;
+        const int base0 = 0 * int(fragStride);
+        const int base1 = 1 * int(fragStride);
+        const int base2 = 2 * int(fragStride);
+        const int base3 = 3 * int(fragStride);
+        int idx0 = base0, idx1 = base1, idx2 = base2, idx3 = base3;
 
-        for (uint j = 0; j < 4; j++) {
-            const uint bytes = (nbBits[j] + 7) >> 3;
-            _bitstream.readBits(&payload[0], nbBits[j]);
-            memset(&payload[bytes], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-            int consumed = 0;
-            int idx = 0;
-            uint64 state = 0;
-            uint8 bits = 0;
-            uint prev = (j == 0) ? 0 : uint(dst[j * fragSize - 1]);
-            const uint fragStart = j * fragSize;
-            const uint fragEnd = fragStart + fragSize;
+        _bitstream.readBits(&_buffer[idx0], nbBits[0]);
+        _bitstream.readBits(&_buffer[idx1], nbBits[1]);
+        _bitstream.readBits(&_buffer[idx2], nbBits[2]);
+        _bitstream.readBits(&_buffer[idx3], nbBits[3]);
+        memset(&_buffer[idx0 + ((nbBits[0] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[idx1 + ((nbBits[1] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[idx2 + ((nbBits[2] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[idx3 + ((nbBits[3] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
 
-#define READ_STATE_ORDER1(state, idx, bits) do {\
-       const uint8 shift = (56 - bits) & -8; \
-       bits += (shift - DECODING_BATCH_SIZE); \
-       state = (state << shift) | (uint64(BigEndian::readLong64(&payload[idx])) >> 1 >> (63 - shift)); \
-       idx += (shift >> 3); \
-    } while (0)
+        uint64 state0 = 0, state1 = 0, state2 = 0, state3 = 0;
+        uint8 bits0 = 0, bits1 = 0, bits2 = 0, bits3 = 0;
+        uint prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+        kanzi::byte* dst0 = &dst[0 * fragSize];
+        kanzi::byte* dst1 = &dst[1 * fragSize];
+        kanzi::byte* dst2 = &dst[2 * fragSize];
+        kanzi::byte* dst3 = &dst[3 * fragSize];
+        uint8 invalid = 0;
+        uint n = 0;
 
-            uint i = fragStart;
+        while (n + 4 < fragSize) {
+            READ_STATE(state0, idx0, bits0);
+            READ_STATE(state1, idx1, bits1);
+            READ_STATE(state2, idx2, bits2);
+            READ_STATE(state3, idx3, bits3);
 
-            while (i < fragEnd - 4) {
-                READ_STATE_ORDER1(state, idx, bits);
-
-                const uint16 val0 = tables[(prev << 12) | ((state >> bits) & TABLE_MASK)];
-                const uint len0 = val0 & 255;
-
-                if ((len0 == 0) || ((consumed += int(len0)) > int(nbBits[j])))
-                    return -1;
-
-                bits -= uint8(len0);
-                prev = val0 >> 8;
-                dst[i++] = kanzi::byte(prev);
-
-                const uint16 val1 = tables[(prev << 12) | ((state >> bits) & TABLE_MASK)];
-                const uint len1 = val1 & 255;
-
-                if ((len1 == 0) || ((consumed += int(len1)) > int(nbBits[j])))
-                    return -1;
-
-                bits -= uint8(len1);
-                prev = val1 >> 8;
-                dst[i++] = kanzi::byte(prev);
-
-                const uint16 val2 = tables[(prev << 12) | ((state >> bits) & TABLE_MASK)];
-                const uint len2 = val2 & 255;
-
-                if ((len2 == 0) || ((consumed += int(len2)) > int(nbBits[j])))
-                    return -1;
-
-                bits -= uint8(len2);
-                prev = val2 >> 8;
-                dst[i++] = kanzi::byte(prev);
-
-                const uint16 val3 = tables[(prev << 12) | ((state >> bits) & TABLE_MASK)];
-                const uint len3 = val3 & 255;
-
-                if ((len3 == 0) || ((consumed += int(len3)) > int(nbBits[j])))
-                    return -1;
-
-                bits -= uint8(len3);
-                prev = val3 >> 8;
-                dst[i++] = kanzi::byte(prev);
-                bits += DECODING_BATCH_SIZE;
+            for (uint k = 0; k < 4; k++) {
+                const uint16 v0 = tables[(prev0 << 12) | ((state0 >> bits0) & TABLE_MASK)];
+                const uint16 v1 = tables[(prev1 << 12) | ((state1 >> bits1) & TABLE_MASK)];
+                const uint16 v2 = tables[(prev2 << 12) | ((state2 >> bits2) & TABLE_MASK)];
+                const uint16 v3 = tables[(prev3 << 12) | ((state3 >> bits3) & TABLE_MASK)];
+                const uint8 l0 = uint8(v0), l1 = uint8(v1), l2 = uint8(v2), l3 = uint8(v3);
+                invalid |= (l0 == 0) | (l1 == 0) | (l2 == 0) | (l3 == 0);
+                bits0 -= l0; bits1 -= l1; bits2 -= l2; bits3 -= l3;
+                prev0 = v0 >> 8; prev1 = v1 >> 8; prev2 = v2 >> 8; prev3 = v3 >> 8;
+                dst0[n + k] = kanzi::byte(prev0);
+                dst1[n + k] = kanzi::byte(prev1);
+                dst2[n + k] = kanzi::byte(prev2);
+                dst3[n + k] = kanzi::byte(prev3);
             }
 
-            READ_STATE_ORDER1(state, idx, bits);
+            bits0 += DECODING_BATCH_SIZE;
+            bits1 += DECODING_BATCH_SIZE;
+            bits2 += DECODING_BATCH_SIZE;
+            bits3 += DECODING_BATCH_SIZE;
+            n += 4;
+        }
 
-            while (i < fragEnd) {
-                const uint16 val = tables[(prev << 12) | ((state >> bits) & TABLE_MASK)];
-                const uint len = val & 255;
+        if (invalid != 0)
+            return -1;
 
-                if ((len == 0) || ((consumed += int(len)) > int(nbBits[j])))
-                    return -1;
+        READ_STATE(state0, idx0, bits0);
+        READ_STATE(state1, idx1, bits1);
+        READ_STATE(state2, idx2, bits2);
+        READ_STATE(state3, idx3, bits3);
 
-                bits -= uint8(len);
-                prev = val >> 8;
-                dst[i++] = kanzi::byte(prev);
-            }
+        while (n < fragSize) {
+            const uint16 v0 = tables[(prev0 << 12) | ((state0 >> bits0) & TABLE_MASK)];
+            const uint16 v1 = tables[(prev1 << 12) | ((state1 >> bits1) & TABLE_MASK)];
+            const uint16 v2 = tables[(prev2 << 12) | ((state2 >> bits2) & TABLE_MASK)];
+            const uint16 v3 = tables[(prev3 << 12) | ((state3 >> bits3) & TABLE_MASK)];
+            const uint8 l0 = uint8(v0), l1 = uint8(v1), l2 = uint8(v2), l3 = uint8(v3);
 
-            const int used = (idx << 3) - (int(int8(bits)) + DECODING_BATCH_SIZE);
-
-            if ((consumed != int(nbBits[j])) || (used != int(nbBits[j])))
+            if ((l0 == 0) || (l1 == 0) || (l2 == 0) || (l3 == 0))
                 return -1;
 
-#undef READ_STATE_ORDER1
+            bits0 -= l0; bits1 -= l1; bits2 -= l2; bits3 -= l3;
+            prev0 = v0 >> 8; prev1 = v1 >> 8; prev2 = v2 >> 8; prev3 = v3 >> 8;
+            dst0[n] = kanzi::byte(prev0);
+            dst1[n] = kanzi::byte(prev1);
+            dst2[n] = kanzi::byte(prev2);
+            dst3[n] = kanzi::byte(prev3);
+            n++;
         }
+
+        const int used0 = ((idx0 - base0) << 3) - (int(int8(bits0)) + DECODING_BATCH_SIZE);
+        const int used1 = ((idx1 - base1) << 3) - (int(int8(bits1)) + DECODING_BATCH_SIZE);
+        const int used2 = ((idx2 - base2) << 3) - (int(int8(bits2)) + DECODING_BATCH_SIZE);
+        const int used3 = ((idx3 - base3) << 3) - (int(int8(bits3)) + DECODING_BATCH_SIZE);
+
+        if ((used0 != int(nbBits[0])) || (used1 != int(nbBits[1])) ||
+            (used2 != int(nbBits[2])) || (used3 != int(nbBits[3])))
+            return -1;
 
         _bitstream.readBits(dst + 4 * fragSize, (size - 4 * fragSize) * 8);
         start += size;
