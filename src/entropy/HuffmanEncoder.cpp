@@ -477,7 +477,11 @@ int HuffmanEncoder::encodeOrder1(const kanzi::byte block[], uint blkptr, uint co
 
         for (uint ctx = 0; ctx < 256; ctx++) {
             updateFrequencies(&freqs[ctx << 8]);
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
             copy(_codes, _codes + 256, &codes[ctx << 8]);
+#else
+            memcpy(&codes[ctx << 8], _codes, sizeof(_codes));
+#endif
         }
 
         // At most twelve bits per symbol, plus padding for the final byte.
