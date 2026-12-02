@@ -17,6 +17,7 @@ limitations under the License.
 #include <cstring>
 #include <sstream>
 #include "../BitStreamException.hpp"
+#include "../Global.hpp"
 #include "RangeDecoder.hpp"
 #include "EntropyUtils.hpp"
 
@@ -70,19 +71,12 @@ int RangeDecoder::decodeHeader(uint frequencies[])
     if (alphabetSize == 0)
         return 0;
 
-    if (alphabetSize != 256) {
-        memset(frequencies, 0, sizeof(uint) * 256);
-    }
-
     const uint logRange = uint(8 + _bitstream.readBits(3));
     const int scale = 1 << logRange;
     _shift = logRange;
     int sum = 0;
     const int chkSize = (alphabetSize >= 64) ? 8 : 6;
-    int llr = 3;
-
-    while (uint(1 << llr) <= logRange)
-        llr++;
+    const int llr = Global::_log2(uint32(logRange)) + 1;
 
     // Decode all frequencies (but the first one) by chunks of size 'inc'
     for (int i = 1; i < alphabetSize; i += chkSize) {
@@ -91,7 +85,7 @@ int RangeDecoder::decodeHeader(uint frequencies[])
         if ((1 << logMax) > scale) {
             stringstream ss;
             ss << "Invalid bitstream: incorrect frequency size ";
-            ss << logMax << " in ANS range decoder";
+            ss << logMax << " in range decoder";
             throw BitStreamException(ss.str(), BitStreamException::INVALID_STREAM);
         }
 
@@ -127,19 +121,30 @@ int RangeDecoder::decodeHeader(uint frequencies[])
     _cumFreqs[0] = 0;
 
     if (_lenF2S < scale) {
-        short* f2s = new short[scale];
+        RangeDecSymbol* f2s = new RangeDecSymbol[scale];
         delete[] _f2s;
         _f2s = f2s;
         _lenF2S = scale;
     }
 
     // Create histogram of frequencies scaled to 'range' and reverse mapping
-    for (int i = 0; i < 256; i++) {
-        _cumFreqs[i + 1] = _cumFreqs[i] + frequencies[i];
-        const int base = int(_cumFreqs[i]);
+    uint16 sumFreq = 0;
 
-        for (int j = frequencies[i] - 1; j >= 0; j--)
-            _f2s[base + j] = short(i);
+    for (int i = 0; i < alphabetSize; i++) {
+        const uint s = _alphabet[i];
+        const uint freq = frequencies[s];
+        RangeDecSymbol sym;
+        sym._cumFreq = sumFreq;
+        sym._freq = uint16(freq);
+        sym._symbol = uint8(s);
+        sym._pad0 = 0;
+        sym._pad1 = 0;
+        RangeDecSymbol* dst = &_f2s[sumFreq];
+
+        for (uint j = 0; j < freq; j++)
+            dst[j] = sym;
+
+        sumFreq = uint16(sumFreq + freq);
     }
 
     return alphabetSize;
@@ -170,17 +175,77 @@ int RangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
             continue;
         }
 
-        _range = TOP_RANGE;
-        _low = 0;
-        _code = _bitstream.readBits(60);
-
-        for (uint i = startChunk; i < endChunk; i++)
-            block[i] = decodeByte();
-
+        decodeChunk(block, startChunk, endChunk);
         startChunk = endChunk;
     }
 
     return count;
+}
+
+static inline uint64 div64_no_branch(uint64 num, uint64 den)
+{
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    uint64 quot;
+    uint64 rem = 0;
+    __asm__("divq %[d]" : "=a"(quot), "+d"(rem) : "a"(num), [d]"r"(den) : "cc");
+    return quot;
+#else
+    return num / den;
+#endif
+}
+
+// Avoid register spills in the hot per-byte loop
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void RangeDecoder::decodeChunk(kanzi::byte block[], uint start, uint end)
+{
+    uint64 range = TOP_RANGE;
+    uint64 low = 0;
+    InputBitStream& bs = _bitstream;
+    uint64 code = bs.readBits(60);
+    const uint shift = _shift;
+    const uint64 maxCum = uint64(1) << shift;
+    const RangeDecSymbol* const f2s = _f2s;
+
+    for (uint i = start; i < end; i++) {
+        range >>= shift;
+
+        if (KANZI_UNLIKELY(range == 0)) {
+            throw BitStreamException("Invalid bitstream: incorrect range in range decoder",
+                BitStreamException::INVALID_STREAM);
+        }
+
+        const uint64 cum = div64_no_branch(code - low, range);
+
+        if (KANZI_UNLIKELY(cum >= maxCum)) {
+            throw BitStreamException("Invalid bitstream: incorrect cumulative frequency in range decoder",
+                BitStreamException::INVALID_STREAM);
+        }
+
+        const RangeDecSymbol sym = f2s[int(cum)];
+        low += uint64(sym._cumFreq) * range;
+        range *= uint64(sym._freq);
+        block[i] = kanzi::byte(sym._symbol);
+
+        while (true) {
+            if (((low ^ (low + range)) & RANGE_MASK) != 0) {
+                if (range > BOTTOM_RANGE)
+                    break;
+
+                // Normalize
+                range = ~(low - 1) & BOTTOM_RANGE;
+            }
+
+            code = (code << 28) | bs.readBits(28);
+            range <<= 28;
+            low <<= 28;
+        }
+    }
+
+    _range = range;
+    _low = low;
+    _code = code;
 }
 
 kanzi::byte RangeDecoder::decodeByte()
@@ -192,16 +257,17 @@ kanzi::byte RangeDecoder::decodeByte()
             BitStreamException::INVALID_STREAM);
     }
 
-    const uint64 cum = (_code - _low) / _range;
+    const uint64 cum = div64_no_branch(_code - _low, _range);
 
     if (cum >= (uint64(1) << _shift)) {
         throw BitStreamException("Invalid bitstream: incorrect cumulative frequency in range decoder",
             BitStreamException::INVALID_STREAM);
     }
 
-    const int symbol = _f2s[int(cum)];
-    const uint64 cumFreq = _cumFreqs[symbol];
-    const uint64 freq = _cumFreqs[symbol + 1] - cumFreq;
+    const RangeDecSymbol sym = _f2s[int(cum)];
+    const int symbol = sym._symbol;
+    const uint64 cumFreq = sym._cumFreq;
+    const uint64 freq = sym._freq;
     _low += (cumFreq * _range);
     _range *= freq;
 

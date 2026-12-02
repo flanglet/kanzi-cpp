@@ -60,7 +60,7 @@ bool RangeEncoder::reset()
     _shift = 0;
     memset(_alphabet, 0, 256 * sizeof(uint));
     memset(_freqs, 0, 256 * sizeof(uint));
-    memset(_cumFreqs, 0, 257 * sizeof(uint64));
+    memset(_cumFreqs, 0, sizeof(_cumFreqs));
     return true;
 }
 
@@ -73,7 +73,7 @@ int RangeEncoder::updateFrequencies(uint frequencies[], int size, int lr)
 
         // Create histogram of frequencies scaled to 'range'
         for (int i = 0; i < 256; i++)
-            _cumFreqs[i + 1] = _cumFreqs[i] + frequencies[i];
+            _cumFreqs[i + 1] = uint16(_cumFreqs[i] + frequencies[i]);
     }
 
     encodeHeader(alphabetSize, _alphabet, frequencies, lr);
@@ -95,11 +95,8 @@ bool RangeEncoder::encodeHeader(int alphabetSize, const uint alphabet[], const u
     if (encoded == 1)
         return true;
 
-    int chkSize = (alphabetSize >= 64) ? 8 : 6;
-    int llr = 3;
-
-    while (1 << llr <= lr)
-        llr++;
+    const int chkSize = (alphabetSize >= 64) ? 8 : 6;
+    const int llr = Global::_log2(uint32(lr)) + 1;
 
     // Encode all frequencies (but the first one) by chunks
     for (int i = 1; i < alphabetSize; i += chkSize) {
@@ -153,16 +150,50 @@ int RangeEncoder::encode(const kanzi::byte block[], uint blkptr, uint count)
         }
 
         _shift = lr;
-
-        for (uint i = startChunk; i < endChunk; i++)
-            encodeByte(block[i]);
-
-        // Flush 'low'
-        _bitstream.writeBits(_low, 60);
+        encodeChunk(block, startChunk, endChunk);
         startChunk = endChunk;
     }
 
     return count;
+}
+
+// Avoid register spills in the hot per-byte loop
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void RangeEncoder::encodeChunk(const kanzi::byte block[], uint start, uint end)
+{
+    uint64 low = _low;
+    uint64 range = _range;
+    const uint shift = _shift;
+    const uint16* const cumFreqs = _cumFreqs;
+    const uint* const freqs = _freqs;
+    OutputBitStream& bs = _bitstream;
+
+    for (uint i = start; i < end; i++) {
+        const int symbol = int(block[i]);
+        range >>= shift;
+        low += uint64(cumFreqs[symbol]) * range;
+        range *= uint64(freqs[symbol]);
+
+        while (true) {
+            if (((low ^ (low + range)) & RANGE_MASK) != 0) {
+                if (range > BOTTOM_RANGE)
+                    break;
+
+                // Normalize
+                range = ~(low - 1) & BOTTOM_RANGE;
+            }
+
+            bs.writeBits(low >> 32, 28);
+            range <<= 28;
+            low <<= 28;
+        }
+    }
+
+    _low = low;
+    _range = range;
+    bs.writeBits(low, 60);
 }
 
 void RangeEncoder::encodeByte(kanzi::byte b)

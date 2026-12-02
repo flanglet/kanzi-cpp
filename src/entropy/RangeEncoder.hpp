@@ -53,7 +53,7 @@ namespace kanzi
        uint64 _range;
        uint _alphabet[256];
        uint _freqs[256];
-       uint64 _cumFreqs[257];
+       uint16 _cumFreqs[257];
        OutputBitStream& _bitstream;
        uint _chunkSize;
        uint _logRange;
@@ -62,6 +62,8 @@ namespace kanzi
        int rebuildStatistics(const byte block[], int start, int end, int lr);
 
        int updateFrequencies(uint frequencies[], int size, int lr);
+
+       void encodeChunk(const byte block[], uint start, uint end);
 
        void encodeByte(byte b);
 

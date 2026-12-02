@@ -24,6 +24,15 @@ limitations under the License.
 namespace kanzi
 {
 
+   struct RangeDecSymbol
+   {
+       uint16 _cumFreq;
+       uint16 _freq;
+       uint8 _symbol;
+       uint8 _pad0;
+       uint16 _pad1;
+   };
+
    // Based on Order 0 range coder by Dmitry Subbotin itself derived from the algorithm
    // described by G.N.N Martin in his seminal article in 1979.
    // [G.N.N. Martin on the Data Recording Conference, Southampton, 1979]
@@ -58,13 +67,15 @@ namespace kanzi
        uint _alphabet[256];
        uint _freqs[256];
        uint64 _cumFreqs[257];
-       short* _f2s;
+       RangeDecSymbol* _f2s;
        int _lenF2S;
        InputBitStream& _bitstream;
        uint _chunkSize;
        uint _shift;
 
        int decodeHeader(uint frequencies[]);
+
+       void decodeChunk(byte block[], uint start, uint end);
 
        byte decodeByte();
 
