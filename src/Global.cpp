@@ -183,42 +183,47 @@ void Global::computeHistogram(const kanzi::byte block[], int length, uint freqs[
         if (withTotal == true)
             freqs[256] = uint(length);
 
-        uint f0[256] = { 0 };
-        uint f1[256] = { 0 };
-        uint f2[256] = { 0 };
-        uint f3[256] = { 0 };
-        const uint8* end16 = &base[length & -16];
-        uint64 q;
+        if (length < 512) {
+            const uint8* const end = &base[length];
 
-        while (p < end16) {
-            memcpy(&q, &p[0], 8);
-            f0[uint8(q>>56)]++;
-            f1[uint8(q>>48)]++;
-            f2[uint8(q>>40)]++;
-            f3[uint8(q>>32)]++;
-            f0[uint8(q>>24)]++;
-            f1[uint8(q>>16)]++;
-            f2[uint8(q>>8)]++;
-            f3[uint8(q)]++;
-            memcpy(&q, &p[8], 8);
-            f0[uint8(q>>56)]++;
-            f1[uint8(q>>48)]++;
-            f2[uint8(q>>40)]++;
-            f3[uint8(q>>32)]++;
-            f0[uint8(q>>24)]++;
-            f1[uint8(q>>16)]++;
-            f2[uint8(q>>8)]++;
-            f3[uint8(q)]++;
-            p += 16;
+            while (p < end)
+                freqs[*p++]++;
+
+            return;
         }
 
-        const uint8* end = &base[length];
+        // 16 independent uint16 lanes per symbol (8 KiB) avoid store-to-load
+        // forwarding stalls on repeated bytes; 512 KiB stripes keep counts <= 32767.
+        uint16 f[256][16];
+        const uint8* const end = &base[length];
+        const int STRIPE = 524272;
+
+        while (p + 16 <= end) {
+            memset(f, 0, sizeof(f));
+            const int rem = int(end - p);
+            const int cur = (rem < STRIPE) ? (rem & -16) : STRIPE;
+            const uint8* const end16 = p + cur;
+
+            while (p < end16) {
+                f[p[0]][0]++;   f[p[1]][1]++;   f[p[2]][2]++;   f[p[3]][3]++;
+                f[p[4]][4]++;   f[p[5]][5]++;   f[p[6]][6]++;   f[p[7]][7]++;
+                f[p[8]][8]++;   f[p[9]][9]++;   f[p[10]][10]++; f[p[11]][11]++;
+                f[p[12]][12]++; f[p[13]][13]++; f[p[14]][14]++; f[p[15]][15]++;
+                p += 16;
+            }
+
+            for (int i = 0; i < 256; i++) {
+                uint sum = 0;
+
+                for (int j = 0; j < 16; j++)
+                    sum += f[i][j];
+
+                freqs[i] += sum;
+            }
+        }
 
         while (p < end)
             freqs[*p++]++;
-
-        for (int i = 0; i < 256; i++)
-            freqs[i] += (f0[i] + f1[i] + f2[i] + f3[i]);
     }
     else { // Order 1
         const int quarter = length >> 2;
@@ -228,16 +233,50 @@ void Global::computeHistogram(const kanzi::byte block[], int length, uint freqs[
         int n3 = 3 * quarter;
 
         if (withTotal == true) {
-            if (length < 32) {
-                uint prv = 0;
+            if (length < 4096) {
+                if (length < 32) {
+                    uint prv = 0;
 
-                for (int i = 0; i < length; i++) {
-                    freqs[prv + uint(p[i])]++;
-                    freqs[prv + 256]++;
-                    prv = 257 * uint(p[i]);
+                    for (int i = 0; i < length; i++) {
+                        freqs[prv + uint(p[i])]++;
+                        freqs[prv + 256]++;
+                        prv = 257 * uint(p[i]);
+                    }
+                }
+                else {
+                    uint prv0 = 0;
+                    uint prv1 = 257 * uint(p[n1 - 1]);
+                    uint prv2 = 257 * uint(p[n2 - 1]);
+                    uint prv3 = 257 * uint(p[n3 - 1]);
+
+                    for (; n0 < quarter; n0++, n1++, n2++, n3++) {
+                        const uint cur0 = uint(p[n0]);
+                        const uint cur1 = uint(p[n1]);
+                        const uint cur2 = uint(p[n2]);
+                        const uint cur3 = uint(p[n3]);
+                        freqs[prv0 + cur0]++;
+                        freqs[prv0 + 256]++;
+                        freqs[prv1 + cur1]++;
+                        freqs[prv1 + 256]++;
+                        freqs[prv2 + cur2]++;
+                        freqs[prv2 + 256]++;
+                        freqs[prv3 + cur3]++;
+                        freqs[prv3 + 256]++;
+                        prv0 = 257 * cur0;
+                        prv1 = 257 * cur1;
+                        prv2 = 257 * cur2;
+                        prv3 = 257 * cur3;
+                    }
+
+                    for (; n3 < length; n3++) {
+                        freqs[prv3 + uint(p[n3])]++;
+                        freqs[prv3 + 256]++;
+                        prv3 = 257 * uint(p[n3]);
+                    }
                 }
             }
             else {
+                // Defer row totals to a sequential pass to halve L2 RMWs in the hot loop
                 uint prv0 = 0;
                 uint prv1 = 257 * uint(p[n1 - 1]);
                 uint prv2 = 257 * uint(p[n2 - 1]);
@@ -249,13 +288,9 @@ void Global::computeHistogram(const kanzi::byte block[], int length, uint freqs[
                     const uint cur2 = uint(p[n2]);
                     const uint cur3 = uint(p[n3]);
                     freqs[prv0 + cur0]++;
-                    freqs[prv0 + 256]++;
                     freqs[prv1 + cur1]++;
-                    freqs[prv1 + 256]++;
                     freqs[prv2 + cur2]++;
-                    freqs[prv2 + 256]++;
                     freqs[prv3 + cur3]++;
-                    freqs[prv3 + 256]++;
                     prv0 = 257 * cur0;
                     prv1 = 257 * cur1;
                     prv2 = 257 * cur2;
@@ -264,8 +299,17 @@ void Global::computeHistogram(const kanzi::byte block[], int length, uint freqs[
 
                 for (; n3 < length; n3++) {
                     freqs[prv3 + uint(p[n3])]++;
-                    freqs[prv3 + 256]++;
                     prv3 = 257 * uint(p[n3]);
+                }
+
+                for (int k = 0; k < 256; k++) {
+                    const uint* row = &freqs[k * 257];
+                    uint sum = 0;
+
+                    for (int i = 0; i < 256; i++)
+                        sum += row[i];
+
+                    freqs[k * 257 + 256] = sum;
                 }
             }
         }
