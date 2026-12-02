@@ -570,7 +570,7 @@ int HuffmanEncoder::encodeOrder1(const kanzi::byte block[], uint blkptr, uint co
             int count = 0;
 
             for (int i = 0; i < 256; i++)
-                count += (f[i] != 0);
+                count += (f[i] != 0 ? 1 : 0);
 
             if (count == 0) {
                 // FULL_ALPHABET (0) + ALPHABET_0 (1)

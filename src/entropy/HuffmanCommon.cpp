@@ -34,8 +34,9 @@ int HuffmanCommon::generateCanonicalCodes(const uint16 sizes[], uint16 codes[], 
         return -1;
 
     if (count > 1) {
-        uint8 present[256] = { 0 };
         uint16 offsets[MAX_SYMBOL_SIZE + 1] = { 0 };
+        bool isSorted = true;
+        int prev = -1;
 
         for (int i = 0; i < count; i++) {
             const uint s = symbols[i];
@@ -45,10 +46,11 @@ int HuffmanCommon::generateCanonicalCodes(const uint16 sizes[], uint16 codes[], 
 
             const uint16 len = sizes[s];
 
-            if ((len == 0) || (len > MAX_SYMBOL_SIZE) || (present[s] != 0))
+            if ((len == 0) || (len > MAX_SYMBOL_SIZE))
                 return -1;
 
-            present[s] = 1;
+            isSorted &= (int(s) > prev);
+            prev = int(s);
             offsets[len]++;
         }
 
@@ -60,10 +62,34 @@ int HuffmanCommon::generateCanonicalCodes(const uint16 sizes[], uint16 codes[], 
             offset += n;
         }
 
-        // Scanning symbols in value order preserves the previous tie break.
-        for (uint s = 0; s < 256; s++) {
-            if (present[s] != 0)
-                symbols[offsets[sizes[s]]++] = s;
+        if (isSorted) {
+            uint tmp[256];
+
+            for (int i = 0; i < count; i++) {
+                const uint s = symbols[i];
+                tmp[offsets[sizes[s]]++] = s;
+            }
+
+            for (int i = 0; i < count; i++)
+                symbols[i] = tmp[i];
+        }
+        else {
+            uint8 present[256] = { 0 };
+
+            for (int i = 0; i < count; i++) {
+                const uint s = symbols[i];
+
+                if (present[s] != 0)
+                    return -1;
+
+                present[s] = 1;
+            }
+
+            // Scanning symbols in value order preserves the previous tie break.
+            for (uint s = 0; s < 256; s++) {
+                if (present[s] != 0)
+                    symbols[offsets[sizes[s]]++] = s;
+            }
         }
     }
 
