@@ -253,31 +253,22 @@ bool HuffmanDecoder::decodeChunk(kanzi::byte block[], uint count)
     const int base1 = 1 * fragStride;
     const int base2 = 2 * fragStride;
     const int base3 = 3 * fragStride;
-    int idx0 = base0;
-    int idx1 = base1;
-    int idx2 = base2;
-    int idx3 = base3;
-
     // Read all compressed data from bitstream
-    _bitstream.readBits(&_buffer[idx0], szBits0);
-    _bitstream.readBits(&_buffer[idx1], szBits1);
-    _bitstream.readBits(&_buffer[idx2], szBits2);
-    _bitstream.readBits(&_buffer[idx3], szBits3);
-    memset(&_buffer[idx0 + ((szBits0 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-    memset(&_buffer[idx1 + ((szBits1 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-    memset(&_buffer[idx2 + ((szBits2 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-    memset(&_buffer[idx3 + ((szBits3 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+    _bitstream.readBits(&_buffer[base0], szBits0);
+    _bitstream.readBits(&_buffer[base1], szBits1);
+    _bitstream.readBits(&_buffer[base2], szBits2);
+    _bitstream.readBits(&_buffer[base3], szBits3);
+    memset(&_buffer[base0 + ((szBits0 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+    memset(&_buffer[base1 + ((szBits1 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+    memset(&_buffer[base2 + ((szBits2 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+    memset(&_buffer[base3 + ((szBits3 + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
 
-    // State variables for each of the four parallel streams
-    uint64 state0 = 0, state1 = 0, state2 = 0, state3 = 0; // bits read from bitstream
-    uint8 bits0 = 0, bits1 = 0, bits2 = 0, bits3 = 0;      // number of available bits in state
-
-#define READ_STATE(state, idx, bits) do {\
-       const uint8 shift = (56 - bits) & -8; \
-       bits += (shift - DECODING_BATCH_SIZE); \
-       state = (state << shift) | (uint64(BigEndian::readLong64(&_buffer[idx])) >> 1 >> (63 - shift)); /* handle shift = 0 */ \
-       idx += (shift >> 3); \
-    } while (0);
+    const kanzi::byte* const buf0 = &_buffer[base0];
+    const kanzi::byte* const buf1 = &_buffer[base1];
+    const kanzi::byte* const buf2 = &_buffer[base2];
+    const kanzi::byte* const buf3 = &_buffer[base3];
+    const uint16* const table = _table;
+    uint bitPos0 = 0, bitPos1 = 0, bitPos2 = 0, bitPos3 = 0;
 
     const int szFrag = count / 4;
     kanzi::byte* block0 = &block[0 * szFrag];
@@ -286,79 +277,64 @@ bool HuffmanDecoder::decodeChunk(kanzi::byte block[], uint count)
     kanzi::byte* block3 = &block[3 * szFrag];
     int n = 0;
 
-    while (n < szFrag - 4) {
-        // Fill 64 bits of state from the bitstream for each stream
-        READ_STATE(state0, idx0, bits0);
-        READ_STATE(state1, idx1, bits1);
-        READ_STATE(state2, idx2, bits2);
-        READ_STATE(state3, idx3, bits3);
+    while (n <= szFrag - 4) {
+        // Load 64 bits MSB-aligned per stream (at least 57 valid bits >= 4 * 12)
+        uint64 state0 = uint64(BigEndian::readLong64(&buf0[bitPos0 >> 3])) << (bitPos0 & 7);
+        uint64 state1 = uint64(BigEndian::readLong64(&buf1[bitPos1 >> 3])) << (bitPos1 & 7);
+        uint64 state2 = uint64(BigEndian::readLong64(&buf2[bitPos2 >> 3])) << (bitPos2 & 7);
+        uint64 state3 = uint64(BigEndian::readLong64(&buf3[bitPos3 >> 3])) << (bitPos3 & 7);
 
-        // Decompress 4 symbols per stream while keeping the decoded values short-lived.
-        const uint16 val00 = _table[(state0 >> bits0) & TABLE_MASK]; bits0 -= uint8(val00);
-        const uint16 val10 = _table[(state1 >> bits1) & TABLE_MASK]; bits1 -= uint8(val10);
-        const uint16 val20 = _table[(state2 >> bits2) & TABLE_MASK]; bits2 -= uint8(val20);
-        const uint16 val30 = _table[(state3 >> bits3) & TABLE_MASK]; bits3 -= uint8(val30);
+        // Decompress 4 symbols per stream
+        const uint16 val00 = table[state0 >> 52]; state0 <<= uint8(val00);
+        const uint16 val10 = table[state1 >> 52]; state1 <<= uint8(val10);
+        const uint16 val20 = table[state2 >> 52]; state2 <<= uint8(val20);
+        const uint16 val30 = table[state3 >> 52]; state3 <<= uint8(val30);
 
-        block0[n + 0] = kanzi::byte(val00 >> 8);
-        block1[n + 0] = kanzi::byte(val10 >> 8);
-        block2[n + 0] = kanzi::byte(val20 >> 8);
-        block3[n + 0] = kanzi::byte(val30 >> 8);
+        const uint16 val01 = table[state0 >> 52]; state0 <<= uint8(val01);
+        const uint16 val11 = table[state1 >> 52]; state1 <<= uint8(val11);
+        const uint16 val21 = table[state2 >> 52]; state2 <<= uint8(val21);
+        const uint16 val31 = table[state3 >> 52]; state3 <<= uint8(val31);
 
-        const uint16 val01 = _table[(state0 >> bits0) & TABLE_MASK]; bits0 -= uint8(val01);
-        const uint16 val11 = _table[(state1 >> bits1) & TABLE_MASK]; bits1 -= uint8(val11);
-        const uint16 val21 = _table[(state2 >> bits2) & TABLE_MASK]; bits2 -= uint8(val21);
-        const uint16 val31 = _table[(state3 >> bits3) & TABLE_MASK]; bits3 -= uint8(val31);
+        const uint16 val02 = table[state0 >> 52]; state0 <<= uint8(val02);
+        const uint16 val12 = table[state1 >> 52]; state1 <<= uint8(val12);
+        const uint16 val22 = table[state2 >> 52]; state2 <<= uint8(val22);
+        const uint16 val32 = table[state3 >> 52]; state3 <<= uint8(val32);
 
-        block0[n + 1] = kanzi::byte(val01 >> 8);
-        block1[n + 1] = kanzi::byte(val11 >> 8);
-        block2[n + 1] = kanzi::byte(val21 >> 8);
-        block3[n + 1] = kanzi::byte(val31 >> 8);
+        const uint16 val03 = table[state0 >> 52];
+        const uint16 val13 = table[state1 >> 52];
+        const uint16 val23 = table[state2 >> 52];
+        const uint16 val33 = table[state3 >> 52];
 
-        const uint16 val02 = _table[(state0 >> bits0) & TABLE_MASK]; bits0 -= uint8(val02);
-        const uint16 val12 = _table[(state1 >> bits1) & TABLE_MASK]; bits1 -= uint8(val12);
-        const uint16 val22 = _table[(state2 >> bits2) & TABLE_MASK]; bits2 -= uint8(val22);
-        const uint16 val32 = _table[(state3 >> bits3) & TABLE_MASK]; bits3 -= uint8(val32);
+        LittleEndian::writeInt32(&block0[n], int32(uint32(val00 >> 8) | (uint32(val01 >> 8) << 8) | (uint32(val02 >> 8) << 16) | (uint32(val03 >> 8) << 24)));
+        LittleEndian::writeInt32(&block1[n], int32(uint32(val10 >> 8) | (uint32(val11 >> 8) << 8) | (uint32(val12 >> 8) << 16) | (uint32(val13 >> 8) << 24)));
+        LittleEndian::writeInt32(&block2[n], int32(uint32(val20 >> 8) | (uint32(val21 >> 8) << 8) | (uint32(val22 >> 8) << 16) | (uint32(val23 >> 8) << 24)));
+        LittleEndian::writeInt32(&block3[n], int32(uint32(val30 >> 8) | (uint32(val31 >> 8) << 8) | (uint32(val32 >> 8) << 16) | (uint32(val33 >> 8) << 24)));
 
-        block0[n + 2] = kanzi::byte(val02 >> 8);
-        block1[n + 2] = kanzi::byte(val12 >> 8);
-        block2[n + 2] = kanzi::byte(val22 >> 8);
-        block3[n + 2] = kanzi::byte(val32 >> 8);
-
-        const uint16 val03 = _table[(state0 >> bits0) & TABLE_MASK]; bits0 -= uint8(val03);
-        const uint16 val13 = _table[(state1 >> bits1) & TABLE_MASK]; bits1 -= uint8(val13);
-        const uint16 val23 = _table[(state2 >> bits2) & TABLE_MASK]; bits2 -= uint8(val23);
-        const uint16 val33 = _table[(state3 >> bits3) & TABLE_MASK]; bits3 -= uint8(val33);
-
-        block0[n + 3] = kanzi::byte(val03 >> 8);
-        block1[n + 3] = kanzi::byte(val13 >> 8);
-        block2[n + 3] = kanzi::byte(val23 >> 8);
-        block3[n + 3] = kanzi::byte(val33 >> 8);
-
-        bits0 += DECODING_BATCH_SIZE;
-        bits1 += DECODING_BATCH_SIZE;
-        bits2 += DECODING_BATCH_SIZE;
-        bits3 += DECODING_BATCH_SIZE;
+        bitPos0 += uint8(val00 + val01 + val02 + val03);
+        bitPos1 += uint8(val10 + val11 + val12 + val13);
+        bitPos2 += uint8(val20 + val21 + val22 + val23);
+        bitPos3 += uint8(val30 + val31 + val32 + val33);
         n += 4;
     }
 
-    // Fill 64 bits of state from the bitstream for each stream
-    READ_STATE(state0, idx0, bits0);
-    READ_STATE(state1, idx1, bits1);
-    READ_STATE(state2, idx2, bits2);
-    READ_STATE(state3, idx3, bits3);
+    if (n < szFrag) {
+        uint64 state0 = uint64(BigEndian::readLong64(&buf0[bitPos0 >> 3])) << (bitPos0 & 7);
+        uint64 state1 = uint64(BigEndian::readLong64(&buf1[bitPos1 >> 3])) << (bitPos1 & 7);
+        uint64 state2 = uint64(BigEndian::readLong64(&buf2[bitPos2 >> 3])) << (bitPos2 & 7);
+        uint64 state3 = uint64(BigEndian::readLong64(&buf3[bitPos3 >> 3])) << (bitPos3 & 7);
 
-    while (n < szFrag) {
-        // Decompress 1 symbol per stream
-        const uint16 val0 = _table[(state0 >> bits0) & TABLE_MASK]; bits0 -= uint8(val0);
-        const uint16 val1 = _table[(state1 >> bits1) & TABLE_MASK]; bits1 -= uint8(val1);
-        const uint16 val2 = _table[(state2 >> bits2) & TABLE_MASK]; bits2 -= uint8(val2);
-        const uint16 val3 = _table[(state3 >> bits3) & TABLE_MASK]; bits3 -= uint8(val3);
+        while (n < szFrag) {
+            const uint16 val0 = table[state0 >> 52]; state0 <<= uint8(val0); bitPos0 += uint8(val0);
+            const uint16 val1 = table[state1 >> 52]; state1 <<= uint8(val1); bitPos1 += uint8(val1);
+            const uint16 val2 = table[state2 >> 52]; state2 <<= uint8(val2); bitPos2 += uint8(val2);
+            const uint16 val3 = table[state3 >> 52]; state3 <<= uint8(val3); bitPos3 += uint8(val3);
 
-        block0[n] = kanzi::byte(val0 >> 8);
-        block1[n] = kanzi::byte(val1 >> 8);
-        block2[n] = kanzi::byte(val2 >> 8);
-        block3[n] = kanzi::byte(val3 >> 8);
-        n++;
+            block0[n] = kanzi::byte(val0 >> 8);
+            block1[n] = kanzi::byte(val1 >> 8);
+            block2[n] = kanzi::byte(val2 >> 8);
+            block3[n] = kanzi::byte(val3 >> 8);
+            n++;
+        }
     }
 
     // Process any remaining bytes at the end of the whole chunk
@@ -367,13 +343,8 @@ bool HuffmanDecoder::decodeChunk(kanzi::byte block[], uint count)
     for (uint i = count4; i < count; i++)
         block[i] = kanzi::byte(_bitstream.readBits(8));
 
-    const int used0 = ((idx0 - base0) << 3) - (int(int8(bits0)) + DECODING_BATCH_SIZE);
-    const int used1 = ((idx1 - base1) << 3) - (int(int8(bits1)) + DECODING_BATCH_SIZE);
-    const int used2 = ((idx2 - base2) << 3) - (int(int8(bits2)) + DECODING_BATCH_SIZE);
-    const int used3 = ((idx3 - base3) << 3) - (int(int8(bits3)) + DECODING_BATCH_SIZE);
-
-    return (used0 == szBits0) && (used1 == szBits1) &&
-           (used2 == szBits2) && (used3 == szBits3);
+    return (int(bitPos0) == szBits0) && (int(bitPos1) == szBits1) &&
+           (int(bitPos2) == szBits2) && (int(bitPos3) == szBits3);
 }
 
 int HuffmanDecoder::decodeV5(kanzi::byte block[], uint blkptr, uint count)
@@ -577,89 +548,116 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
         const int base1 = 1 * int(fragStride);
         const int base2 = 2 * int(fragStride);
         const int base3 = 3 * int(fragStride);
-        int idx0 = base0, idx1 = base1, idx2 = base2, idx3 = base3;
+        _bitstream.readBits(&_buffer[base0], nbBits[0]);
+        _bitstream.readBits(&_buffer[base1], nbBits[1]);
+        _bitstream.readBits(&_buffer[base2], nbBits[2]);
+        _bitstream.readBits(&_buffer[base3], nbBits[3]);
+        memset(&_buffer[base0 + ((nbBits[0] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[base1 + ((nbBits[1] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[base2 + ((nbBits[2] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
+        memset(&_buffer[base3 + ((nbBits[3] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
 
-        _bitstream.readBits(&_buffer[idx0], nbBits[0]);
-        _bitstream.readBits(&_buffer[idx1], nbBits[1]);
-        _bitstream.readBits(&_buffer[idx2], nbBits[2]);
-        _bitstream.readBits(&_buffer[idx3], nbBits[3]);
-        memset(&_buffer[idx0 + ((nbBits[0] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-        memset(&_buffer[idx1 + ((nbBits[1] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-        memset(&_buffer[idx2 + ((nbBits[2] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-        memset(&_buffer[idx3 + ((nbBits[3] + 7) >> 3)], 0, HUFFMAN_FRAGMENT_GUARD_BYTES);
-
-        uint64 state0 = 0, state1 = 0, state2 = 0, state3 = 0;
-        uint8 bits0 = 0, bits1 = 0, bits2 = 0, bits3 = 0;
+        const kanzi::byte* const buf0 = &_buffer[base0];
+        const kanzi::byte* const buf1 = &_buffer[base1];
+        const kanzi::byte* const buf2 = &_buffer[base2];
+        const kanzi::byte* const buf3 = &_buffer[base3];
+        uint bitPos0 = 0, bitPos1 = 0, bitPos2 = 0, bitPos3 = 0;
         uint prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
         kanzi::byte* dst0 = &dst[0 * fragSize];
         kanzi::byte* dst1 = &dst[1 * fragSize];
         kanzi::byte* dst2 = &dst[2 * fragSize];
         kanzi::byte* dst3 = &dst[3 * fragSize];
-        uint8 invalid = 0;
+        uint32 invalid = 0;
         uint n = 0;
 
-        while (n + 4 < fragSize) {
-            READ_STATE(state0, idx0, bits0);
-            READ_STATE(state1, idx1, bits1);
-            READ_STATE(state2, idx2, bits2);
-            READ_STATE(state3, idx3, bits3);
+        while (n + 4 <= fragSize) {
+            uint64 state0 = uint64(BigEndian::readLong64(&buf0[bitPos0 >> 3])) << (bitPos0 & 7);
+            uint64 state1 = uint64(BigEndian::readLong64(&buf1[bitPos1 >> 3])) << (bitPos1 & 7);
+            uint64 state2 = uint64(BigEndian::readLong64(&buf2[bitPos2 >> 3])) << (bitPos2 & 7);
+            uint64 state3 = uint64(BigEndian::readLong64(&buf3[bitPos3 >> 3])) << (bitPos3 & 7);
 
-            for (uint k = 0; k < 4; k++) {
-                const uint16 v0 = tables[(prev0 << 12) | ((state0 >> bits0) & TABLE_MASK)];
-                const uint16 v1 = tables[(prev1 << 12) | ((state1 >> bits1) & TABLE_MASK)];
-                const uint16 v2 = tables[(prev2 << 12) | ((state2 >> bits2) & TABLE_MASK)];
-                const uint16 v3 = tables[(prev3 << 12) | ((state3 >> bits3) & TABLE_MASK)];
-                const uint8 l0 = uint8(v0), l1 = uint8(v1), l2 = uint8(v2), l3 = uint8(v3);
-                invalid |= (l0 == 0) | (l1 == 0) | (l2 == 0) | (l3 == 0);
-                bits0 -= l0; bits1 -= l1; bits2 -= l2; bits3 -= l3;
-                prev0 = v0 >> 8; prev1 = v1 >> 8; prev2 = v2 >> 8; prev3 = v3 >> 8;
-                dst0[n + k] = kanzi::byte(prev0);
-                dst1[n + k] = kanzi::byte(prev1);
-                dst2[n + k] = kanzi::byte(prev2);
-                dst3[n + k] = kanzi::byte(prev3);
-            }
+            const uint16 v00 = tables[(prev0 << 12) | uint(state0 >> 52)];
+            const uint16 v10 = tables[(prev1 << 12) | uint(state1 >> 52)];
+            const uint16 v20 = tables[(prev2 << 12) | uint(state2 >> 52)];
+            const uint16 v30 = tables[(prev3 << 12) | uint(state3 >> 52)];
+            const uint32 l00 = uint8(v00), l10 = uint8(v10), l20 = uint8(v20), l30 = uint8(v30);
+            invalid |= (l00 - 1) | (l10 - 1) | (l20 - 1) | (l30 - 1);
+            state0 <<= l00; state1 <<= l10; state2 <<= l20; state3 <<= l30;
+            prev0 = v00 >> 8; prev1 = v10 >> 8; prev2 = v20 >> 8; prev3 = v30 >> 8;
+            dst0[n + 0] = kanzi::byte(prev0); dst1[n + 0] = kanzi::byte(prev1);
+            dst2[n + 0] = kanzi::byte(prev2); dst3[n + 0] = kanzi::byte(prev3);
 
-            bits0 += DECODING_BATCH_SIZE;
-            bits1 += DECODING_BATCH_SIZE;
-            bits2 += DECODING_BATCH_SIZE;
-            bits3 += DECODING_BATCH_SIZE;
+            const uint16 v01 = tables[(prev0 << 12) | uint(state0 >> 52)];
+            const uint16 v11 = tables[(prev1 << 12) | uint(state1 >> 52)];
+            const uint16 v21 = tables[(prev2 << 12) | uint(state2 >> 52)];
+            const uint16 v31 = tables[(prev3 << 12) | uint(state3 >> 52)];
+            const uint32 l01 = uint8(v01), l11 = uint8(v11), l21 = uint8(v21), l31 = uint8(v31);
+            invalid |= (l01 - 1) | (l11 - 1) | (l21 - 1) | (l31 - 1);
+            state0 <<= l01; state1 <<= l11; state2 <<= l21; state3 <<= l31;
+            prev0 = v01 >> 8; prev1 = v11 >> 8; prev2 = v21 >> 8; prev3 = v31 >> 8;
+            dst0[n + 1] = kanzi::byte(prev0); dst1[n + 1] = kanzi::byte(prev1);
+            dst2[n + 1] = kanzi::byte(prev2); dst3[n + 1] = kanzi::byte(prev3);
+
+            const uint16 v02 = tables[(prev0 << 12) | uint(state0 >> 52)];
+            const uint16 v12 = tables[(prev1 << 12) | uint(state1 >> 52)];
+            const uint16 v22 = tables[(prev2 << 12) | uint(state2 >> 52)];
+            const uint16 v32 = tables[(prev3 << 12) | uint(state3 >> 52)];
+            const uint32 l02 = uint8(v02), l12 = uint8(v12), l22 = uint8(v22), l32 = uint8(v32);
+            invalid |= (l02 - 1) | (l12 - 1) | (l22 - 1) | (l32 - 1);
+            state0 <<= l02; state1 <<= l12; state2 <<= l22; state3 <<= l32;
+            prev0 = v02 >> 8; prev1 = v12 >> 8; prev2 = v22 >> 8; prev3 = v32 >> 8;
+            dst0[n + 2] = kanzi::byte(prev0); dst1[n + 2] = kanzi::byte(prev1);
+            dst2[n + 2] = kanzi::byte(prev2); dst3[n + 2] = kanzi::byte(prev3);
+
+            const uint16 v03 = tables[(prev0 << 12) | uint(state0 >> 52)];
+            const uint16 v13 = tables[(prev1 << 12) | uint(state1 >> 52)];
+            const uint16 v23 = tables[(prev2 << 12) | uint(state2 >> 52)];
+            const uint16 v33 = tables[(prev3 << 12) | uint(state3 >> 52)];
+            const uint32 l03 = uint8(v03), l13 = uint8(v13), l23 = uint8(v23), l33 = uint8(v33);
+            invalid |= (l03 - 1) | (l13 - 1) | (l23 - 1) | (l33 - 1);
+            prev0 = v03 >> 8; prev1 = v13 >> 8; prev2 = v23 >> 8; prev3 = v33 >> 8;
+            dst0[n + 3] = kanzi::byte(prev0); dst1[n + 3] = kanzi::byte(prev1);
+            dst2[n + 3] = kanzi::byte(prev2); dst3[n + 3] = kanzi::byte(prev3);
+
+            bitPos0 += l00 + l01 + l02 + l03;
+            bitPos1 += l10 + l11 + l12 + l13;
+            bitPos2 += l20 + l21 + l22 + l23;
+            bitPos3 += l30 + l31 + l32 + l33;
             n += 4;
         }
 
-        if (invalid != 0)
+        if ((invalid >> 31) != 0)
             return -1;
 
-        READ_STATE(state0, idx0, bits0);
-        READ_STATE(state1, idx1, bits1);
-        READ_STATE(state2, idx2, bits2);
-        READ_STATE(state3, idx3, bits3);
+        if (n < fragSize) {
+            uint64 state0 = uint64(BigEndian::readLong64(&buf0[bitPos0 >> 3])) << (bitPos0 & 7);
+            uint64 state1 = uint64(BigEndian::readLong64(&buf1[bitPos1 >> 3])) << (bitPos1 & 7);
+            uint64 state2 = uint64(BigEndian::readLong64(&buf2[bitPos2 >> 3])) << (bitPos2 & 7);
+            uint64 state3 = uint64(BigEndian::readLong64(&buf3[bitPos3 >> 3])) << (bitPos3 & 7);
 
-        while (n < fragSize) {
-            const uint16 v0 = tables[(prev0 << 12) | ((state0 >> bits0) & TABLE_MASK)];
-            const uint16 v1 = tables[(prev1 << 12) | ((state1 >> bits1) & TABLE_MASK)];
-            const uint16 v2 = tables[(prev2 << 12) | ((state2 >> bits2) & TABLE_MASK)];
-            const uint16 v3 = tables[(prev3 << 12) | ((state3 >> bits3) & TABLE_MASK)];
-            const uint8 l0 = uint8(v0), l1 = uint8(v1), l2 = uint8(v2), l3 = uint8(v3);
+            while (n < fragSize) {
+                const uint16 v0 = tables[(prev0 << 12) | uint(state0 >> 52)];
+                const uint16 v1 = tables[(prev1 << 12) | uint(state1 >> 52)];
+                const uint16 v2 = tables[(prev2 << 12) | uint(state2 >> 52)];
+                const uint16 v3 = tables[(prev3 << 12) | uint(state3 >> 52)];
+                const uint8 l0 = uint8(v0), l1 = uint8(v1), l2 = uint8(v2), l3 = uint8(v3);
 
-            if ((l0 == 0) || (l1 == 0) || (l2 == 0) || (l3 == 0))
-                return -1;
+                if ((l0 == 0) || (l1 == 0) || (l2 == 0) || (l3 == 0))
+                    return -1;
 
-            bits0 -= l0; bits1 -= l1; bits2 -= l2; bits3 -= l3;
-            prev0 = v0 >> 8; prev1 = v1 >> 8; prev2 = v2 >> 8; prev3 = v3 >> 8;
-            dst0[n] = kanzi::byte(prev0);
-            dst1[n] = kanzi::byte(prev1);
-            dst2[n] = kanzi::byte(prev2);
-            dst3[n] = kanzi::byte(prev3);
-            n++;
+                state0 <<= l0; state1 <<= l1; state2 <<= l2; state3 <<= l3;
+                bitPos0 += l0; bitPos1 += l1; bitPos2 += l2; bitPos3 += l3;
+                prev0 = v0 >> 8; prev1 = v1 >> 8; prev2 = v2 >> 8; prev3 = v3 >> 8;
+                dst0[n] = kanzi::byte(prev0);
+                dst1[n] = kanzi::byte(prev1);
+                dst2[n] = kanzi::byte(prev2);
+                dst3[n] = kanzi::byte(prev3);
+                n++;
+            }
         }
 
-        const int used0 = ((idx0 - base0) << 3) - (int(int8(bits0)) + DECODING_BATCH_SIZE);
-        const int used1 = ((idx1 - base1) << 3) - (int(int8(bits1)) + DECODING_BATCH_SIZE);
-        const int used2 = ((idx2 - base2) << 3) - (int(int8(bits2)) + DECODING_BATCH_SIZE);
-        const int used3 = ((idx3 - base3) << 3) - (int(int8(bits3)) + DECODING_BATCH_SIZE);
-
-        if ((used0 != int(nbBits[0])) || (used1 != int(nbBits[1])) ||
-            (used2 != int(nbBits[2])) || (used3 != int(nbBits[3])))
+        if ((bitPos0 != nbBits[0]) || (bitPos1 != nbBits[1]) ||
+            (bitPos2 != nbBits[2]) || (bitPos3 != nbBits[3]))
             return -1;
 
         _bitstream.readBits(dst + 4 * fragSize, (size - 4 * fragSize) * 8);
