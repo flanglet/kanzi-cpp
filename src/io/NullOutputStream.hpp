@@ -27,6 +27,11 @@ namespace kanzi
            return traits::not_eof(c);
        }
 
+       std::streamsize xsputn(const T*, std::streamsize n)
+       {
+           return n;
+       }
+
        void close() {}
    };
 
