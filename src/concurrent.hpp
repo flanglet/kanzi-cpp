@@ -43,14 +43,16 @@ limitations under the License.
 
 
 #ifdef CONCURRENCY_ENABLED
+   #include <cstddef>
+   #include <cstring>
    #include <vector>
-   #include <queue>
    #include <memory>
    #include <thread>
    #include <mutex>
    #include <condition_variable>
    #include <future>
    #include <functional>
+   #include <type_traits>
    #if __cplusplus >= 201703L
    #include <tuple>
    #endif
@@ -65,10 +67,17 @@ limitations under the License.
           #include <immintrin.h>
           #define CPU_PAUSE() _mm_pause()
       #else
-         #define CPU_PAUSE() std::this_thread::yield();
+         #define CPU_PAUSE() std::this_thread::yield()
+      #endif
+   #elif defined(__aarch64__) || defined(_M_ARM64)
+      #ifdef _MSC_VER
+          #include <intrin.h>
+          #define CPU_PAUSE() __yield()
+      #else
+          #define CPU_PAUSE() __asm__ __volatile__("yield" ::: "memory")
       #endif
    #else
-      #define CPU_PAUSE() std::this_thread::yield();
+      #define CPU_PAUSE() std::this_thread::yield()
    #endif
 #else
    #define CPU_PAUSE()
@@ -89,11 +98,16 @@ class Task {
 #ifdef CONCURRENCY_ENABLED
    class ThreadPool FINAL {
    public:
-       ThreadPool(int threads = 8);
+       explicit ThreadPool(int threads = 8);
+
+       ThreadPool(const ThreadPool&) = delete;
+       ThreadPool& operator=(const ThreadPool&) = delete;
+       ThreadPool(ThreadPool&&) = delete;
+       ThreadPool& operator=(ThreadPool&&) = delete;
 
        template<class F, class... Args>
 #if __cplusplus >= 201703L // result_of deprecated from C++17
-       std::future<typename std::invoke_result_t<F, Args...>> schedule(F&& f, Args&&... args);
+       std::future<std::invoke_result_t<F, Args...>> schedule(F&& f, Args&&... args);
 #else
        std::future<typename std::result_of<F(Args...)>::type> schedule(F&& f, Args&&... args);
 #endif
@@ -101,19 +115,170 @@ class Task {
        ~ThreadPool() noexcept;
 
    private:
+       // Lightweight move-only callable avoiding shared_ptr + std::function overhead.
+       class MoveOnlyTask {
+       public:
+           MoveOnlyTask() noexcept : _ops(nullptr) {}
+
+           template<class F, typename std::enable_if<!std::is_same<typename std::decay<F>::type, MoveOnlyTask>::value, int>::type = 0>
+           explicit MoveOnlyTask(F&& f) : _ops(nullptr) {
+               using Fn = typename std::decay<F>::type;
+               init(std::forward<F>(f),
+                   std::integral_constant<bool, (sizeof(Fn) <= STORAGE_SIZE) && (alignof(Fn) <= alignof(std::max_align_t))>());
+           }
+
+           MoveOnlyTask(MoveOnlyTask&& other) noexcept : _ops(other._ops) {
+               if (_ops != nullptr) {
+                   _ops->move(other._storage, _storage);
+                   other._ops = nullptr;
+               }
+           }
+
+           MoveOnlyTask& operator=(MoveOnlyTask&& other) noexcept {
+               if (this != &other) {
+                   reset();
+                   _ops = other._ops;
+
+                   if (_ops != nullptr) {
+                       _ops->move(other._storage, _storage);
+                       other._ops = nullptr;
+                   }
+               }
+
+               return *this;
+           }
+
+           ~MoveOnlyTask() noexcept { reset(); }
+
+           void operator()() {
+               if (_ops != nullptr)
+                   _ops->invoke(_storage);
+           }
+
+           MoveOnlyTask(const MoveOnlyTask&) = delete;
+           MoveOnlyTask& operator=(const MoveOnlyTask&) = delete;
+
+       private:
+           struct Ops {
+               void (*invoke)(void*);
+               void (*move)(void*, void*) noexcept;
+               void (*destroy)(void*) noexcept;
+           };
+
+           template<class Fn>
+           static const Ops* inlineOps() noexcept {
+               static const Ops ops = {
+                   [](void* s) { (*static_cast<Fn*>(s))(); },
+                   [](void* src, void* dst) noexcept {
+                       Fn* p = static_cast<Fn*>(src);
+                       ::new (dst) Fn(std::move(*p));
+                       p->~Fn();
+                   },
+                   [](void* s) noexcept { static_cast<Fn*>(s)->~Fn(); }
+               };
+               return &ops;
+           }
+
+           template<class Fn>
+           static const Ops* heapOps() noexcept {
+               static const Ops ops = {
+                   [](void* s) {
+                       Fn* p;
+                       std::memcpy(&p, s, sizeof(p));
+                       (*p)();
+                   },
+                   [](void* src, void* dst) noexcept { std::memcpy(dst, src, sizeof(Fn*)); },
+                   [](void* s) noexcept {
+                       Fn* p;
+                       std::memcpy(&p, s, sizeof(p));
+                       delete p;
+                   }
+               };
+               return &ops;
+           }
+
+           template<class F>
+           void init(F&& f, std::true_type) {
+               using Fn = typename std::decay<F>::type;
+               ::new (_storage) Fn(std::forward<F>(f));
+               _ops = inlineOps<Fn>();
+           }
+
+           template<class F>
+           void init(F&& f, std::false_type) {
+               using Fn = typename std::decay<F>::type;
+               Fn* p = new Fn(std::forward<F>(f));
+               std::memcpy(_storage, &p, sizeof(p));
+               _ops = heapOps<Fn>();
+           }
+
+           void reset() noexcept {
+               if (_ops != nullptr) {
+                   _ops->destroy(_storage);
+                   _ops = nullptr;
+               }
+           }
+
+           static const size_t STORAGE_SIZE = sizeof(void*) * 4;
+           alignas(std::max_align_t) unsigned char _storage[STORAGE_SIZE];
+           const Ops* _ops;
+       };
+
+       void pushTask(MoveOnlyTask&& task);
+       MoveOnlyTask popTask() noexcept;
+
        std::vector<std::thread> _workers;
-       std::queue<std::function<void()>> _tasks;
+       std::vector<MoveOnlyTask> _tasks;
+       size_t _head;
+       size_t _count;
        std::mutex _mutex;
        std::condition_variable _condition;
        bool _stop;
    };
 
 
+   inline void ThreadPool::pushTask(MoveOnlyTask&& task)
+   {
+       if (_count == _tasks.size()) {
+           const size_t oldCap = _tasks.size();
+           const size_t newCap = (oldCap == 0) ? 64 : (oldCap << 1);
+           std::vector<MoveOnlyTask> newTasks(newCap);
+
+           if (oldCap > 0) {
+               const size_t mask = oldCap - 1;
+
+               for (size_t i = 0; i < _count; i++)
+                   newTasks[i] = std::move(_tasks[(_head + i) & mask]);
+           }
+
+           _tasks.swap(newTasks);
+           _head = 0;
+       }
+
+       _tasks[(_head + _count) & (_tasks.size() - 1)] = std::move(task);
+       _count++;
+   }
+
+
+   inline ThreadPool::MoveOnlyTask ThreadPool::popTask() noexcept
+   {
+       MoveOnlyTask task = std::move(_tasks[_head]);
+       _head = (_head + 1) & (_tasks.size() - 1);
+       _count--;
+       return task;
+   }
+
+
    inline ThreadPool::ThreadPool(int threads)
-       :   _stop(false)
+       :   _tasks(64)
+       ,   _head(0)
+       ,   _count(0)
+       ,   _stop(false)
    {
        if ((threads <= 0) || (threads > 1024))
            throw std::invalid_argument("The number of threads must be in [1..1024]");
+
+       _workers.reserve(size_t(threads));
 
        // Start and run threads
        try {
@@ -123,18 +288,17 @@ class Task {
                    {
                        for(;;)
                        {
-                           std::function<void()> task;
+                           MoveOnlyTask task;
 
                            {
                                std::unique_lock<std::mutex> lock(_mutex);
                                _condition.wait(lock,
-                                   [this] { return _stop || !_tasks.empty(); });
+                                   [this] { return _stop || (_count > 0); });
 
-                               if (_stop && _tasks.empty())
+                               if (_stop && (_count == 0))
                                    return;
 
-                               task = std::move(_tasks.front());
-                               _tasks.pop();
+                               task = popTask();
                            }
 
                            task();
@@ -162,9 +326,9 @@ class Task {
 
    template<class F, class... Args>
 #if __cplusplus >= 201703L // result_of deprecated from C++17
-   std::future<typename std::invoke_result_t<F, Args...> > ThreadPool::schedule(F&& f, Args&&... args)
+   std::future<std::invoke_result_t<F, Args...>> ThreadPool::schedule(F&& f, Args&&... args)
    {
-       using return_type = typename std::invoke_result<F, Args...>::type;
+       using return_type = std::invoke_result_t<F, Args...>;
 #else
    std::future<typename std::result_of<F(Args...)>::type> ThreadPool::schedule(F&& f, Args&&... args)
    {
@@ -172,18 +336,18 @@ class Task {
 #endif
 
        #if __cplusplus >= 201703L
-       auto task = std::make_shared<std::packaged_task<return_type()>>(
+       std::packaged_task<return_type()> task(
            [fn = std::forward<F>(f), params = std::make_tuple(std::forward<Args>(args)...)]() mutable -> return_type {
                return std::apply(std::move(fn), std::move(params));
            }
        );
        #else
-       auto task = std::make_shared<std::packaged_task<return_type()>>(
+       std::packaged_task<return_type()> task(
            std::bind(std::forward<F>(f), std::forward<Args>(args)...)
        );
        #endif
 
-       std::future<return_type> res = task->get_future();
+       std::future<return_type> res = task.get_future();
 
        {
            std::unique_lock<std::mutex> lock(_mutex);
@@ -191,7 +355,7 @@ class Task {
            if (_stop == true)
                throw std::runtime_error("ThreadPool stopped");
 
-           _tasks.emplace([task](){ (*task)(); });
+           pushTask(MoveOnlyTask(std::move(task)));
        }
 
        _condition.notify_one();
@@ -202,15 +366,21 @@ class Task {
    // the destructor joins all threads
    inline ThreadPool::~ThreadPool() noexcept
    {
-       {
-           std::unique_lock<std::mutex> lock(_mutex);
-           _stop = true;
+       try {
+           {
+               std::unique_lock<std::mutex> lock(_mutex);
+               _stop = true;
+           }
+
+           _condition.notify_all();
+
+           for (std::thread& w : _workers) {
+               if (w.joinable())
+                   w.join();
+           }
        }
-
-       _condition.notify_all();
-
-       for (std::thread& w : _workers)
-           w.join();
+       catch (...) {
+       }
    }
 
 
@@ -222,9 +392,12 @@ class Task {
 
         ~BoundedConcurrentQueue() { }
 
-        T* get() { int idx = _index.fetch_add(1, std::memory_order_acq_rel); return (idx >= _size) ? nullptr : &_data[idx]; }
+        BoundedConcurrentQueue(const BoundedConcurrentQueue&) = delete;
+        BoundedConcurrentQueue& operator=(const BoundedConcurrentQueue&) = delete;
 
-        void clear() { _index.store(_size); }
+        T* get() { int idx = _index.fetch_add(1, std::memory_order_relaxed); return (idx >= _size) ? nullptr : &_data[idx]; }
+
+        void clear() { _index.store(_size, std::memory_order_relaxed); }
 
     private:
         std::atomic_int _index;
@@ -244,7 +417,7 @@ class Task {
     #define FETCH_ADD_ATOMIC(a, v) ((a).fetch_add((v), std::memory_order_acq_rel))
     #define COMPARE_EXCHANGE_ATOMIC(obj, expected, desired) \
                                     ((obj).compare_exchange_strong((expected), (desired), \
-                                    std::memory_order_release, std::memory_order_acquire))
+                                    std::memory_order_acq_rel, std::memory_order_acquire))
 
 #else
 
