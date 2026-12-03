@@ -38,7 +38,7 @@ namespace kanzi
       uint32 _invFreq; // Fixed-point reciprocal frequency
       int32 _bias; // Bias
       uint16 _cmplFreq; // Complement of frequency: (1 << scale_bits) - freq
-      uint16 _invShift; // Reciprocal shift - 32
+      uint16 _invShift; // Reciprocal shift
    };
 
 
@@ -102,7 +102,7 @@ namespace kanzi
 
       if (freq < 2) {
          _invFreq = uint32(0xFFFFFFFF);
-         _invShift = 0;
+         _invShift = 32;
          _bias = cumFreq + (1 << logRange) - 1;
       }
       else {
@@ -110,7 +110,7 @@ namespace kanzi
 
          // Alverson, "Integer Division using reciprocals"
          _invFreq = uint32(((uint64(1) << (shift + 31)) + freq - 1) / freq);
-         _invShift = uint16(shift - 1);
+         _invShift = uint16(32 + shift - 1);
          _bias = cumFreq;
       }
    }
@@ -125,7 +125,7 @@ namespace kanzi
       // Compute next ANS state
       // C(s,x) = M floor(x/q_s) + mod(x,q_s) + b_s where b_s = q_0 + ... + q_{s-1}
       // st = ((st / freq) << lr) + (st % freq) + cumFreq;
-      const uint32 q = uint32((uint64(uint32(st)) * uint64(sym._invFreq)) >> 32) >> sym._invShift;
+      const uint32 q = uint32((uint64(uint32(st)) * uint64(sym._invFreq)) >> sym._invShift);
       return st + sym._bias + int(q) * int(sym._cmplFreq);
    }
 }

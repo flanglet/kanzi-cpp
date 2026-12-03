@@ -73,7 +73,7 @@ namespace kanzi
       uint _order;
       uint _logRange;
 
-      bool decodeChunk(byte block[], uint count);
+      bool decodeChunk(byte block[], uint count, bool usePacked);
 
       template<bool branched>
       uint decodeSymbol(byte*& p, uint& st, const ANSDecSymbol& sym, const int mask) const;
@@ -81,7 +81,7 @@ namespace kanzi
       // The packed order-0 table stores symbol, frequency, and slot offset.
       static uint decodeSymbol(byte*& p, uint st, uint32 entry);
 
-      int decodeHeader(uint frequencies[], uint alphabet[]);
+      int decodeHeader(uint frequencies[], uint alphabet[], bool usePacked);
 
       void _dispose() const {}
    };

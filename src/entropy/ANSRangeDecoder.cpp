@@ -18,6 +18,7 @@ limitations under the License.
 #include <sstream>
 #include "../BitStreamException.hpp"
 #include "../Global.hpp"
+#include "../Memory.hpp"
 #include "ANSRangeDecoder.hpp"
 #include "EntropyUtils.hpp"
 
@@ -88,7 +89,7 @@ ANSRangeDecoder::~ANSRangeDecoder()
     delete[] _packed;
 }
 
-int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
+int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool usePacked)
 {
     _logRange = int(8 + _bitstream.readBits(3));
 
@@ -100,8 +101,10 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
 
     int res = 0;
     const int dim = 255 * _order + 1;
+    // Packed tables replace two dependent lookups with one for default ranges.
+    const bool packed = usePacked && (((_order == 0) && (_logRange == 12)) || ((_order == 1) && (_logRange == 11)));
 
-    if (_f2sSize < (dim << _logRange)) {
+    if (!packed && (_f2sSize < (dim << _logRange))) {
         const int newSize = dim << _logRange;
         uint8* f2s = new uint8[newSize];
         delete[] _f2s;
@@ -109,11 +112,8 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
         _f2sSize = newSize;
     }
 
-    // The packed map is specialized for the default order-0 12-bit range.
-    const bool packed = (_order == 0) && (_logRange == 12);
-
     if (packed && (_packed == nullptr))
-        _packed = new uint32[1 << 12];
+        _packed = new uint32[dim << _logRange];
 
     const uint scale = 1 << _logRange;
     const int llr = Global::_log2(_logRange) + 1;
@@ -128,7 +128,19 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
 
             if (_order == 1) {
                 // Empty ANS1 alphabets implicitly model the singleton {0}.
-                if (_symbols[k << 8]._freq != uint16(scale - 1)) {
+                if (packed) {
+                    if (_symbols[k << 8]._cumFreq != 0xFFFF) {
+                        uint32* dst = &_packed[k << 11];
+                        const uint32 base = (scale - 1) << 19;
+
+                        for (uint j = 0; j < scale; j++)
+                            dst[j] = base + j;
+
+                        _symbols[k << 8]._cumFreq = 0xFFFF;
+                        _symbols[k << 8]._freq = 0;
+                    }
+                }
+                else if (_symbols[k << 8]._freq != uint16(scale - 1)) {
                     memset(&_f2s[k << _logRange], 0, size_t(scale));
                     _symbols[k << 8].reset(0, scale, _logRange);
                 }
@@ -182,7 +194,7 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
         f[alphabet[0]] = uint(scale - sum);
         sum = 0;
         ANSDecSymbol* symb = &_symbols[k << 8];
-        uint8* freq2sym = &_f2s[k << _logRange];
+        uint8* freq2sym = packed ? nullptr : &_f2s[k << _logRange];
 
         // Create reverse mapping
         for (int i = 0; i < alphabetSize; i++) {
@@ -190,15 +202,24 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
             const uint freqSym = f[s];
 
             if (packed) {
-                // Each 12-bit slot stores symbol[8], frequency[12], and
-                // slot - cumulativeFrequency[12], replacing two decode lookups
-                // with one. Here sum is the cumulative frequency and j is that
-                // slot offset, so packed[sum + j] contains the needed values.
                 const uint freq = (freqSym >= scale) ? scale - 1 : freqSym;
-                const uint32 entry = (uint32(s) << 24) | (freq << 12);
 
-                for (uint j = 0; j < freqSym; j++)
-                    _packed[sum + j] = entry | j;
+                if (_order == 0) {
+                    // Order 0 (12-bit): symbol[8], frequency[12], offset[12].
+                    const uint32 entry = (uint32(s) << 24) | (freq << 12);
+                    uint32* dst = &_packed[sum];
+
+                    for (uint j = 0; j < freqSym; j++)
+                        dst[j] = entry + j;
+                }
+                else {
+                    // Order 1 (11-bit): frequency[11], symbol[8], offset[11].
+                    const uint32 entry = (freq << 19) | (uint32(s) << 11);
+                    uint32* dst = &_packed[(k << 11) + sum];
+
+                    for (uint j = 0; j < freqSym; j++)
+                        dst[j] = entry + j;
+                }
             }
             else {
                 memset(&freq2sym[sum], s, size_t(freqSym));
@@ -206,6 +227,11 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[])
             }
 
             sum += freqSym;
+        }
+
+        if (packed && (_order == 1)) {
+            symb[0]._cumFreq = 0;
+            symb[0]._freq = 0;
         }
 
         res += alphabetSize;
@@ -238,7 +264,8 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
 
     while (startChunk < end) {
         const uint sizeChunk = min(uint(_chunkSize), end - startChunk);
-        const int alphabetSize = decodeHeader(_freqs, alphabet);
+        const bool usePacked = (_order == 0) || (sizeChunk >= (1 << 20));
+        const int alphabetSize = decodeHeader(_freqs, alphabet, usePacked);
 
         if (alphabetSize == 0)
             return startChunk - blkptr;
@@ -247,7 +274,7 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
             // Shortcut for chunks with only one symbol
             memset(&block[startChunk], alphabet[0], size_t(sizeChunk));
         } else {
-            if (decodeChunk(&block[startChunk], sizeChunk) == false)
+            if (decodeChunk(&block[startChunk], sizeChunk, usePacked) == false)
                 return -1;
         }
 
@@ -257,7 +284,7 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
     return count;
 }
 
-bool ANSRangeDecoder::decodeChunk(kanzi::byte block[], uint count)
+bool ANSRangeDecoder::decodeChunk(kanzi::byte block[], uint count, bool usePacked)
 {
     // Read chunk size
     const uint sz = uint(EntropyUtils::readVarInt(_bitstream));
@@ -340,24 +367,53 @@ bool ANSRangeDecoder::decodeChunk(kanzi::byte block[], uint count)
         for (int batch = 0; batch < quarter; batch += ANS_DECODE_CHECK_INTERVAL >> 2) {
             const int endBatch = min(batch + (ANS_DECODE_CHECK_INTERVAL >> 2), quarter);
 
-            if (_logRange == 11) {
+            if ((_logRange == 11) && usePacked) {
+                const uint32* const packed = _packed;
+
                 for ( ; i0 < endBatch; i0++, i1++, i2++, i3++) {
-                    const uint8 cur3 = _f2s[(prv3 << 11) + (st3 & 2047)];
-                    const uint8 cur2 = _f2s[(prv2 << 11) + (st2 & 2047)];
-                    const uint8 cur1 = _f2s[(prv1 << 11) + (st1 & 2047)];
-                    const uint8 cur0 = _f2s[(prv0 << 11) + (st0 & 2047)];
-                    const ANSDecSymbol& sym3 = _symbols[(prv3 << 8) | cur3];
-                    const ANSDecSymbol& sym2 = _symbols[(prv2 << 8) | cur2];
-                    const ANSDecSymbol& sym1 = _symbols[(prv1 << 8) | cur1];
-                    const ANSDecSymbol& sym0 = _symbols[(prv0 << 8) | cur0];
+                    const uint32 e3 = packed[(prv3 << 11) + (st3 & 2047)];
+                    const uint32 e2 = packed[(prv2 << 11) + (st2 & 2047)];
+                    const uint32 e1 = packed[(prv1 << 11) + (st1 & 2047)];
+                    const uint32 e0 = packed[(prv0 << 11) + (st0 & 2047)];
+                    st3 = (e3 >> 19) * (st3 >> 11) + (e3 & 2047);
+                    st2 = (e2 >> 19) * (st2 >> 11) + (e2 & 2047);
+                    st1 = (e1 >> 19) * (st1 >> 11) + (e1 & 2047);
+                    st0 = (e0 >> 19) * (st0 >> 11) + (e0 & 2047);
+                    if (st3 < ANS_TOP) { st3 = (st3 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st2 < ANS_TOP) { st2 = (st2 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st1 < ANS_TOP) { st1 = (st1 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st0 < ANS_TOP) { st0 = (st0 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    prv3 = uint8(e3 >> 11);
+                    prv2 = uint8(e2 >> 11);
+                    prv1 = uint8(e1 >> 11);
+                    prv0 = uint8(e0 >> 11);
+                    block[i3] = kanzi::byte(prv3);
+                    block[i2] = kanzi::byte(prv2);
+                    block[i1] = kanzi::byte(prv1);
+                    block[i0] = kanzi::byte(prv0);
+                }
+            }
+            else if (_logRange == 11) {
+                const uint8* const f2s = _f2s;
+                const ANSDecSymbol* const symbols = _symbols;
+
+                for ( ; i0 < endBatch; i0++, i1++, i2++, i3++) {
+                    const uint8 cur3 = f2s[(prv3 << 11) + (st3 & 2047)];
+                    const uint8 cur2 = f2s[(prv2 << 11) + (st2 & 2047)];
+                    const uint8 cur1 = f2s[(prv1 << 11) + (st1 & 2047)];
+                    const uint8 cur0 = f2s[(prv0 << 11) + (st0 & 2047)];
+                    const ANSDecSymbol& sym3 = symbols[(prv3 << 8) | cur3];
+                    const ANSDecSymbol& sym2 = symbols[(prv2 << 8) | cur2];
+                    const ANSDecSymbol& sym1 = symbols[(prv1 << 8) | cur1];
+                    const ANSDecSymbol& sym0 = symbols[(prv0 << 8) | cur0];
                     st3 = sym3._freq * (st3 >> 11) + (st3 & 2047) - sym3._cumFreq;
-                    if (st3 < ANS_TOP) { st3 = (st3 << 16) | (uint(p[0]) << 8) | uint(p[1]); p += 2; }
                     st2 = sym2._freq * (st2 >> 11) + (st2 & 2047) - sym2._cumFreq;
-                    if (st2 < ANS_TOP) { st2 = (st2 << 16) | (uint(p[0]) << 8) | uint(p[1]); p += 2; }
                     st1 = sym1._freq * (st1 >> 11) + (st1 & 2047) - sym1._cumFreq;
-                    if (st1 < ANS_TOP) { st1 = (st1 << 16) | (uint(p[0]) << 8) | uint(p[1]); p += 2; }
                     st0 = sym0._freq * (st0 >> 11) + (st0 & 2047) - sym0._cumFreq;
-                    if (st0 < ANS_TOP) { st0 = (st0 << 16) | (uint(p[0]) << 8) | uint(p[1]); p += 2; }
+                    if (st3 < ANS_TOP) { st3 = (st3 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st2 < ANS_TOP) { st2 = (st2 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st1 < ANS_TOP) { st1 = (st1 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
+                    if (st0 < ANS_TOP) { st0 = (st0 << 16) | uint(uint16(BigEndian::readInt16(p))); p += 2; }
                     block[i3] = kanzi::byte(cur3);
                     block[i2] = kanzi::byte(cur2);
                     block[i1] = kanzi::byte(cur1);

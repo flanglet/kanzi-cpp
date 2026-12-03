@@ -215,25 +215,14 @@ void ANSRangeEncoder::encodeChunk(const kanzi::byte block[], int end)
     for (int i = end - 1; i >= end4; i--)
         *p-- = block[i];
 
+    const ANSEncSymbol* const symbols = _symbols;
+
     if (_order == 0) {
-        int i = end4 - 1;
-
-        for ( ; i >= 7; i -= 8) {
-            st0 = encodeSymbol(p, st0, _symbols[int(block[i])]);
-            st1 = encodeSymbol(p, st1, _symbols[int(block[i - 1])]);
-            st2 = encodeSymbol(p, st2, _symbols[int(block[i - 2])]);
-            st3 = encodeSymbol(p, st3, _symbols[int(block[i - 3])]);
-            st0 = encodeSymbol(p, st0, _symbols[int(block[i - 4])]);
-            st1 = encodeSymbol(p, st1, _symbols[int(block[i - 5])]);
-            st2 = encodeSymbol(p, st2, _symbols[int(block[i - 6])]);
-            st3 = encodeSymbol(p, st3, _symbols[int(block[i - 7])]);
-        }
-
-        for ( ; i > 0; i -= 4) {
-            st0 = encodeSymbol(p, st0, _symbols[int(block[i])]);
-            st1 = encodeSymbol(p, st1, _symbols[int(block[i - 1])]);
-            st2 = encodeSymbol(p, st2, _symbols[int(block[i - 2])]);
-            st3 = encodeSymbol(p, st3, _symbols[int(block[i - 3])]);
+        for (int i = end4 - 1; i > 0; i -= 4) {
+            st0 = encodeSymbol(p, st0, symbols[int(block[i])]);
+            st1 = encodeSymbol(p, st1, symbols[int(block[i - 1])]);
+            st2 = encodeSymbol(p, st2, symbols[int(block[i - 2])]);
+            st3 = encodeSymbol(p, st3, symbols[int(block[i - 3])]);
         }
     }
     else if (end4 != 0) { // Order 1. A shorter chunk has only raw tail bytes.
@@ -249,13 +238,13 @@ void ANSRangeEncoder::encodeChunk(const kanzi::byte block[], int end)
 
         for ( ; i0 >= 0; i0--, i1--, i2--, i3--) {
             const int cur0 = int(block[i0]);
-            st0 = encodeSymbol(p, st0, _symbols[(cur0 << 8) | prv0]);
+            st0 = encodeSymbol(p, st0, symbols[(cur0 << 8) | prv0]);
             const int cur1 = int(block[i1]);
-            st1 = encodeSymbol(p, st1, _symbols[(cur1 << 8) | prv1]);
+            st1 = encodeSymbol(p, st1, symbols[(cur1 << 8) | prv1]);
             const int cur2 = int(block[i2]);
-            st2 = encodeSymbol(p, st2, _symbols[(cur2 << 8) | prv2]);
+            st2 = encodeSymbol(p, st2, symbols[(cur2 << 8) | prv2]);
             const int cur3 = int(block[i3]);
-            st3 = encodeSymbol(p, st3, _symbols[(cur3 << 8) | prv3]);
+            st3 = encodeSymbol(p, st3, symbols[(cur3 << 8) | prv3]);
             prv0 = cur0;
             prv1 = cur1;
             prv2 = cur2;
