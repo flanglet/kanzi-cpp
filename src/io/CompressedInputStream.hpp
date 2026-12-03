@@ -257,6 +257,9 @@ namespace kanzi
 
 
    private:
+       void initResources(InputStream& is, int checksum);
+       void releaseResources();
+
        static const int BITSTREAM_TYPE;
        static const int BITSTREAM_FORMAT_VERSION;
        static const int DEFAULT_BUFFER_SIZE;

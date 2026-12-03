@@ -102,25 +102,11 @@ CompressedOutputStream::CompressedOutputStream(OutputStream& os,
     _initialized = 0;
     _closed = 0;
     _allocator = nullptr;
-    _obs = new DefaultOutputBitStream(os, DEFAULT_BUFFER_SIZE);
     _entropyType = EntropyEncoderFactory::getType(entropy.c_str());
     _transformType = TransformFactory<kanzi::byte>::getType(transform.c_str());
 
-    if (checksum == 0) {
-       _hasher32 = nullptr;
-       _hasher64 = nullptr;
-    }
-    else if (checksum == 32) {
-       _hasher32 = new XXHash32(BITSTREAM_TYPE);
-       _hasher64 = nullptr;
-    }
-    else if (checksum == 64) {
-       _hasher32 = nullptr;
-       _hasher64 = new XXHash64(BITSTREAM_TYPE);
-    }
-    else {
+    if ((checksum != 0) && (checksum != 32) && (checksum != 64))
         throw invalid_argument("The block checksum size must be 0, 32 or 64");
-    }
 
     _jobs = tasks;
     _ctx.putInt("blockSize", _blockSize);
@@ -146,14 +132,7 @@ CompressedOutputStream::CompressedOutputStream(OutputStream& os,
         _jobsPerTask[0] = 1;
     }
 
-    // Allocate first buffer and add padding for incompressible blocks
-    _buffers = new SliceArray<kanzi::byte>*[2 * _jobs];
-
-    for (int i = 0; i < 2 * _jobs; i++)
-       _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
-
-    const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
-    SliceArray<kanzi::byte>::ensureCapacity(*_buffers[0], bufSize, _allocator);
+    initResources(os, checksum);
 }
 
 CompressedOutputStream::CompressedOutputStream(OutputStream& os, Context& ctx, bool headerless)
@@ -205,7 +184,6 @@ CompressedOutputStream::CompressedOutputStream(OutputStream& os, Context& ctx, b
     _closed = 0;
     _headless = headerless;
     _allocator = _ctx.getAllocator();
-    _obs = new DefaultOutputBitStream(os, DEFAULT_BUFFER_SIZE);
     _ctx.putInt("bsVersion", BITSTREAM_FORMAT_VERSION);
     string entropyCodec = ctx.getString("entropy");
     string transform = ctx.getString("transform");
@@ -213,21 +191,8 @@ CompressedOutputStream::CompressedOutputStream(OutputStream& os, Context& ctx, b
     _transformType = TransformFactory<kanzi::byte>::getType(transform.c_str());
     int checksum = ctx.getInt("checksum", 0);
 
-    if (checksum == 0) {
-       _hasher32 = nullptr;
-       _hasher64 = nullptr;
-    }
-    else if (checksum == 32) {
-       _hasher32 = new XXHash32(BITSTREAM_TYPE);
-       _hasher64 = nullptr;
-    }
-    else if (checksum == 64) {
-       _hasher32 = nullptr;
-       _hasher64 = new XXHash64(BITSTREAM_TYPE);
-    }
-    else {
+    if ((checksum != 0) && (checksum != 32) && (checksum != 64))
         throw invalid_argument("The block checksum size must be 0, 32 or 64");
-    }
 
 #ifdef CONCURRENCY_ENABLED
     _futures.resize(_jobs);
@@ -246,14 +211,55 @@ CompressedOutputStream::CompressedOutputStream(OutputStream& os, Context& ctx, b
         _jobsPerTask[0] = 1;
     }
 
-    _buffers = new SliceArray<kanzi::byte>*[2 * _jobs];
+    initResources(os, checksum);
+}
 
-    for (int i = 0; i < 2 * _jobs; i++)
-       _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
+void CompressedOutputStream::initResources(OutputStream& os, int checksum)
+{
+    _buffers = nullptr;
+    _obs = nullptr;
+    _hasher32 = nullptr;
+    _hasher64 = nullptr;
 
-    // Allocate first buffer and add padding for incompressible blocks
-    const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
-    SliceArray<kanzi::byte>::ensureCapacity(*_buffers[0], bufSize, _allocator);
+    try {
+        if (checksum == 32)
+            _hasher32 = new XXHash32(BITSTREAM_TYPE);
+        else if (checksum == 64)
+            _hasher64 = new XXHash64(BITSTREAM_TYPE);
+
+        _buffers = new SliceArray<kanzi::byte>*[2 * _jobs]();
+
+        for (int i = 0; i < 2 * _jobs; i++)
+            _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
+
+        // Allocate first buffer and add padding for incompressible blocks.
+        const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
+        SliceArray<kanzi::byte>::ensureCapacity(*_buffers[0], bufSize, _allocator);
+
+        _obs = new DefaultOutputBitStream(os, DEFAULT_BUFFER_SIZE);
+    }
+    catch (...) {
+        releaseResources();
+        throw;
+    }
+}
+
+void CompressedOutputStream::releaseResources()
+{
+    if (_buffers != nullptr) {
+        for (int i = 0; i < 2 * _jobs; i++) {
+            if (_buffers[i] != nullptr) {
+                SliceArray<kanzi::byte>::releaseBuffer(*_buffers[i], _allocator);
+                delete _buffers[i];
+            }
+        }
+
+        delete[] _buffers;
+    }
+
+    delete _obs;
+    delete _hasher32;
+    delete _hasher64;
 }
 
 CompressedOutputStream::~CompressedOutputStream()
@@ -265,23 +271,7 @@ CompressedOutputStream::~CompressedOutputStream()
         // Ignore and continue
     }
 
-    for (int i = 0; i < 2 * _jobs; i++) {
-        SliceArray<kanzi::byte>::releaseBuffer(*_buffers[i], _allocator);
-        delete _buffers[i];
-    }
-
-    delete[] _buffers;
-    delete _obs;
-
-    if (_hasher32 != nullptr) {
-        delete _hasher32;
-        _hasher32 = nullptr;
-    }
-
-    if (_hasher64 != nullptr) {
-        delete _hasher64;
-        _hasher64 = nullptr;
-    }
+    releaseResources();
 }
 
 void CompressedOutputStream::writeHeader()
@@ -604,34 +594,21 @@ void CompressedOutputStream::submitBlock()
 ostream& CompressedOutputStream::put(char c)
 {
     try {
-        if (_buffers[_bufferId]->_index >= _bufferThreshold) {
-            // Submit current buffer
-            submitBlock();
-
-            // Rotate to next buffer
-            _bufferId = (_bufferId + 1) % _jobs;
-
-            // If concurrent, wait if the target buffer is still busy
-#ifdef CONCURRENCY_ENABLED
-            if (_futures[_bufferId].valid()) {
-                EncodingTaskResult res = _futures[_bufferId].get();
-
-                if (res._error != 0)
-                    throw IOException(res._msg, res._error);
-            }
-#endif
-
-            // Allocation / Reset logic
-            const int bufSize = max(_blockSize + (_blockSize >> 6), 65536);
-
-            if (_buffers[_bufferId]->_length == 0)
-                SliceArray<kanzi::byte>::ensureCapacity(*_buffers[_bufferId], bufSize, _allocator);
-
-            _buffers[_bufferId]->_index = 0;
-        }
+        if (_buffers[_bufferId]->_index >= _bufferThreshold)
+            processBuffer();
 
         _buffers[_bufferId]->_array[_buffers[_bufferId]->_index++] = kanzi::byte(c);
         return *this;
+    }
+    catch (const IOException&) {
+        try {
+            setstate(ios::badbit);
+        }
+        catch (const ios_base::failure&) {
+            // Keep the original error code even if badbit is in the exception mask.
+        }
+
+        throw;
     }
     catch (const exception& e) {
         setstate(std::ios::badbit);
@@ -1002,7 +979,11 @@ T EncodingTask<T>::run()
         // Protect the block header and its outer encoded bit length independently
         // from the optional checksum of the decoded payload.
         const uint32 hash = 0x1E35A7BDu;
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
         uint32 cksum = hash * 0x01030507u;
+#else
+        uint32 cksum = uint32(uint64(hash) * 0x01030507u);
+#endif
         cksum = CompressedOutputStream::mix32(cksum, hash, uint32(mode));
         cksum = CompressedOutputStream::mix32(cksum, hash, uint32(uint8_t(headerSkipFlags)));
         cksum = CompressedOutputStream::mix32(cksum, hash, uint32(postTransformLength));

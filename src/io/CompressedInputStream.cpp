@@ -76,8 +76,6 @@ CompressedInputStream::CompressedInputStream(InputStream& is,
         throw invalid_argument("The number of jobs is limited to 1 in this version");
 #endif
 
-    _hasher32 = nullptr;
-    _hasher64 = nullptr;
     _blockId = 0;
     _bufferId = 0;
     _maxBufferId = 0;
@@ -91,11 +89,9 @@ CompressedInputStream::CompressedInputStream(InputStream& is,
     _closed = 0;
     _gcount = 0;
     _allocator = nullptr;
-    _ibs = new DefaultInputBitStream(is, DEFAULT_BUFFER_SIZE);
     _jobs = tasks;
     _outputSize = originalSize;
     _nbInputBlocks = 0;
-    _buffers = new SliceArray<kanzi::byte>*[2 * _jobs];
     _headless = headerless;
     _consumeBlockId = 0;
 
@@ -111,17 +107,8 @@ CompressedInputStream::CompressedInputStream(InputStream& is,
        _ctx.putString("transform", transform);
        _ctx.putInt("blockSize", blockSize);
 
-       if (checksum == 32) {
-          _hasher32 = new XXHash32(BITSTREAM_TYPE);
-          _hasher64 = nullptr;
-       }
-       else if (checksum == 64) {
-          _hasher32 = nullptr;
-          _hasher64 = new XXHash64(BITSTREAM_TYPE);
-       }
-       else if (checksum != 0) {
+       if ((checksum != 0) && (checksum != 32) && (checksum != 64))
            throw invalid_argument("The block checksum size must be 0, 32 or 64");
-       }
     }
 
     _jobsPerTask.resize(_jobs);
@@ -133,8 +120,7 @@ CompressedInputStream::CompressedInputStream(InputStream& is,
     _results.resize(_jobs);
 #endif
 
-    for (int i = 0; i < 2 * _jobs; i++)
-        _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
+    initResources(is, _headless ? checksum : 0);
 }
 
 CompressedInputStream::CompressedInputStream(InputStream& is, Context& ctx, bool headerless)
@@ -169,14 +155,13 @@ CompressedInputStream::CompressedInputStream(InputStream& is, Context& ctx, bool
     _initialized = 0;
     _closed = 0;
     _gcount = 0;
-    _ibs = new DefaultInputBitStream(is, DEFAULT_BUFFER_SIZE);
     _jobs = tasks;
-    _hasher32 = nullptr;
-    _hasher64 = nullptr;
     _outputSize = 0;
     _nbInputBlocks = 0;
     _headless = headerless;
     _consumeBlockId = 0;
+
+    int checksum = 0;
 
     if (_headless == true) {
         // Validation of required values
@@ -217,24 +202,10 @@ CompressedInputStream::CompressedInputStream(InputStream& is, Context& ctx, bool
         const int nbBlocks = int((_outputSize + int64(_blockSize - 1)) / int64(_blockSize));
         _nbInputBlocks = min(nbBlocks, MAX_CONCURRENCY - 1);
 
-        // Optional checksum
-        int checksum = ctx.getInt("checksum", 0);
+        checksum = ctx.getInt("checksum", 0);
 
-        if (checksum == 0) {
-            _hasher32 = nullptr;
-            _hasher64 = nullptr;
-        }
-        else if (checksum == 32) {
-            _hasher32 = new XXHash32(BITSTREAM_TYPE);
-            _hasher64 = nullptr;
-        }
-        else if (checksum == 64) {
-            _hasher32 = nullptr;
-            _hasher64 = new XXHash64(BITSTREAM_TYPE);
-        }
-        else {
+        if ((checksum != 0) && (checksum != 32) && (checksum != 64))
             throw invalid_argument("The block checksum size must be 0, 32 or 64");
-        }
     }
 
     _jobsPerTask.resize(_jobs);
@@ -246,10 +217,52 @@ CompressedInputStream::CompressedInputStream(InputStream& is, Context& ctx, bool
     _results.resize(_jobs);
 #endif
 
-    _buffers = new SliceArray<kanzi::byte>*[2 * _jobs];
 
-    for (int i = 0; i < 2 * _jobs; i++)
-        _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
+    initResources(is, checksum);
+}
+
+void CompressedInputStream::initResources(InputStream& is, int checksum)
+{
+    _buffers = nullptr;
+    _ibs = nullptr;
+    _hasher32 = nullptr;
+    _hasher64 = nullptr;
+
+    try {
+        if (checksum == 32)
+            _hasher32 = new XXHash32(BITSTREAM_TYPE);
+        else if (checksum == 64)
+            _hasher64 = new XXHash64(BITSTREAM_TYPE);
+
+        _buffers = new SliceArray<kanzi::byte>*[2 * _jobs]();
+
+        for (int i = 0; i < 2 * _jobs; i++)
+            _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
+
+        _ibs = new DefaultInputBitStream(is, DEFAULT_BUFFER_SIZE);
+    }
+    catch (...) {
+        releaseResources();
+        throw;
+    }
+}
+
+void CompressedInputStream::releaseResources()
+{
+    if (_buffers != nullptr) {
+        for (int i = 0; i < 2 * _jobs; i++) {
+            if (_buffers[i] != nullptr) {
+                SliceArray<kanzi::byte>::releaseBuffer(*_buffers[i], _allocator);
+                delete _buffers[i];
+            }
+        }
+
+        delete[] _buffers;
+    }
+
+    delete _ibs;
+    delete _hasher32;
+    delete _hasher64;
 }
 
 CompressedInputStream::~CompressedInputStream()
@@ -261,23 +274,7 @@ CompressedInputStream::~CompressedInputStream()
         // Ignore and continue
     }
 
-    for (int i = 0; i < 2 * _jobs; i++) {
-        SliceArray<kanzi::byte>::releaseBuffer(*_buffers[i], _allocator);
-        delete _buffers[i];
-    }
-
-    delete[] _buffers;
-    delete _ibs;
-
-    if (_hasher32 != nullptr) {
-        delete _hasher32;
-        _hasher32 = nullptr;
-    }
-
-    if (_hasher64 != nullptr) {
-        delete _hasher64;
-        _hasher64 = nullptr;
-    }
+    releaseResources();
 }
 
 void CompressedInputStream::submitBlock(int bufferId)
@@ -453,11 +450,16 @@ istream& CompressedInputStream::read(char* data, streamsize length)
     if (length < 0)
         throw ios_base::failure("Invalid buffer size");
 
+    _gcount = 0;
+
+    if ((length > 0) && !good()) {
+        setstate(ios::failbit);
+        return *this;
+    }
+
+    streamsize remaining = length;
+
     try {
-        streamsize remaining = length;
-
-        _gcount = 0;
-
         while (remaining > 0) {
             // Reuse _get(0) logic implicitly
             if (LOAD_ATOMIC(_initialized) == 0) {
@@ -473,7 +475,6 @@ istream& CompressedInputStream::read(char* data, streamsize length)
                 if (_futures[_bufferId].valid()) {
                      res = _futures[_bufferId].get();
                 } else {
-                     setstate(ios::eofbit);
                      break;
                 }
 #else
@@ -505,10 +506,8 @@ istream& CompressedInputStream::read(char* data, streamsize length)
                 _available = res._decoded;
                 _buffers[_bufferId]->_index = 0;
 
-                if ((_available == 0) && (res._skipped == false)) {
-                   setstate(ios::eofbit);
+                if ((_available == 0) && (res._skipped == false))
                    break;
-                }
             }
 
             const streamsize lenChunk = min(remaining, streamsize(_available));
@@ -527,8 +526,6 @@ istream& CompressedInputStream::read(char* data, streamsize length)
                 _consumeBlockId++;
             }
         }
-
-        return *this;
     }
     catch (const IOException&) {
         setstate(ios::badbit);
@@ -542,6 +539,11 @@ istream& CompressedInputStream::read(char* data, streamsize length)
         setstate(ios::badbit);
         throw;
     }
+
+    if (remaining > 0)
+        setstate(ios::eofbit | ios::failbit);
+
+    return *this;
 }
 
 
@@ -881,7 +883,11 @@ int DecodingTask<T>::readBlockHeader(InputBitStream* ibs, int bsVersion,
         const uint32 headerChecksum = uint32(ibs->readBits(8));
         header._bytes[idx] = kanzi::byte(headerChecksum);
         const uint32 hash = 0x1E35A7BDu;
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
         uint32 cksum = hash * 0x01030507u;
+#else
+        uint32 cksum = uint32(uint64(hash) * 0x01030507u);
+#endif
         cksum = CompressedInputStream::mix32_v7(cksum, hash, uint32(uint8(mode)));
         cksum = CompressedInputStream::mix32_v7(cksum, hash, uint32(uint8(skipFlags)));
         cksum = CompressedInputStream::mix32_v7(cksum, hash, preTransformLength);
