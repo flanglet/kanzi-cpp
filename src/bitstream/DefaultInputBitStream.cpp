@@ -16,8 +16,69 @@ limitations under the License.
 #include <algorithm>
 #include "DefaultInputBitStream.hpp"
 
+#if defined(__GNUG__) || defined(__clang__)
+    #define BS_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+    #define BS_RESTRICT __restrict
+#else
+    #define BS_RESTRICT
+#endif
+
 using namespace kanzi;
 using namespace std;
+
+static inline void shiftCopyBytes(kanzi::byte* BS_RESTRICT dst,
+                                  const kanzi::byte* BS_RESTRICT srcPrev,
+                                  const kanzi::byte* BS_RESTRICT srcNext,
+                                  uint count, uint shl, uint shr)
+{
+    uint k = 0;
+#if defined(USE_INTRINSICS) && defined(__AVX2__)
+    const __m256i maskLo = _mm256_set1_epi8(char((1u << shl) - 1u));
+    const __m256i maskHi = _mm256_set1_epi8(char(~((1u << shl) - 1u)));
+    const int ishl = int(shl);
+    const int ishr = int(shr);
+
+    for (; k + 32 <= count; k += 32) {
+        const __m256i prev = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&srcPrev[k]));
+        const __m256i next = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&srcNext[k]));
+        const __m256i hi = _mm256_and_si256(_mm256_slli_epi16(prev, ishl), maskHi);
+        const __m256i lo = _mm256_and_si256(_mm256_srli_epi16(next, ishr), maskLo);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst[k]), _mm256_or_si256(hi, lo));
+    }
+#elif defined(USE_INTRINSICS) && defined(__SSE2__)
+    const __m128i maskLo = _mm_set1_epi8(char((1u << shl) - 1u));
+    const __m128i maskHi = _mm_set1_epi8(char(~((1u << shl) - 1u)));
+    const int ishl = int(shl);
+    const int ishr = int(shr);
+
+    for (; k + 16 <= count; k += 16) {
+        const __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&srcPrev[k]));
+        const __m128i next = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&srcNext[k]));
+        const __m128i hi = _mm_and_si128(_mm_slli_epi16(prev, ishl), maskHi);
+        const __m128i lo = _mm_and_si128(_mm_srli_epi16(next, ishr), maskLo);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[k]), _mm_or_si128(hi, lo));
+    }
+#elif defined(USE_INTRINSICS) && (defined(__ARM_NEON) || defined(__aarch64__))
+    const int8x16_t vshl = vdupq_n_s8(int8(shl));
+    const int8x16_t vshr = vdupq_n_s8(-int8(shr));
+
+    for (; k + 16 <= count; k += 16) {
+        const uint8x16_t prev = vld1q_u8(reinterpret_cast<const uint8*>(&srcPrev[k]));
+        const uint8x16_t next = vld1q_u8(reinterpret_cast<const uint8*>(&srcNext[k]));
+        const uint8x16_t out = vorrq_u8(vshlq_u8(prev, vshl), vshlq_u8(next, vshr));
+        vst1q_u8(reinterpret_cast<uint8*>(&dst[k]), out);
+    }
+#else
+    for (; k + 8 <= count; k += 8) {
+        const uint64 prev = uint64(BigEndian::readLong64(&srcPrev[k]));
+        const uint64 out = (prev << shl) | (uint64(uint8(srcNext[k + 7])) >> shr);
+        BigEndian::writeLong64(&dst[k], int64(out));
+    }
+#endif
+    for (; k < count; k++)
+        dst[k] = kanzi::byte((uint(uint8(srcPrev[k])) << shl) | (uint(uint8(srcNext[k])) >> shr));
+}
 
 DefaultInputBitStream::DefaultInputBitStream(InputStream& is, uint bufferSize) : _is(is)
 {
@@ -59,98 +120,111 @@ uint DefaultInputBitStream::readBits(kanzi::byte bits[], uint count)
 
     // Byte aligned cursor ?
     if ((_availBits & 7) == 0) {
-        if (_availBits == 0)
-            _availBits = pullCurrent();
-
         // Empty _current
         while ((_availBits > 0) && (remaining >= 8)) {
-            bits[start] = kanzi::byte(readBits(8));
-            start++;
+            _availBits -= 8;
+            bits[start++] = kanzi::byte(_current >> _availBits);
             remaining -= 8;
         }
 
-        prefetchRead(&_buffer[_position]);
-        uint availBytes = uint(_maxPosition + 1 - _position);
+        if (remaining >= 8) {
+            uint availBytes = uint(_maxPosition + 1 - _position);
+            uint remBytes = remaining >> 3;
 
-        // Copy internal buffer to bits array
-        while ((remaining >> 3) > availBytes) {
-            memcpy(&bits[start], &_buffer[_position], availBytes);
-            start += availBytes;
-            remaining -= (availBytes << 3);
-            _position = _maxPosition + 1;
+            if (availBytes > 0) {
+                const uint copyBytes = min(remBytes, availBytes);
+                memcpy(&bits[start], &_buffer[_position], copyBytes);
+                _position += int(copyBytes);
+                start += copyBytes;
+                remBytes -= copyBytes;
+                remaining -= (copyBytes << 3);
+            }
 
-            const int read = readFromInputStream(_bufferSize);
-            availBytes = uint(_maxPosition + 1 - _position);
+            if (remBytes >= _bufferSize) {
+                // Direct read from underlying stream, bypassing _buffer
+                _read += (int64(_position) << 3);
+                _position = 0;
+                _maxPosition = -1;
 
-            if (read < int(_bufferSize))
-                break;
-        }
+                while (remBytes >= _bufferSize) {
+                    int size = -1;
+                    bool isEOF = false;
+                    bool hasReadError = false;
 
-        const uint r = min((remaining >> 6) << 3, availBytes);
+                    try {
+                        _is.read(reinterpret_cast<char*>(&bits[start]), remBytes);
+                        size = (_is.good() == true) ? int(remBytes) : int(_is.gcount());
+                        isEOF = (_is.eof() == true);
+                        hasReadError = (_is.bad() == true) || ((_is.fail() == true) && (isEOF == false));
+                        _is.clear();
+                    }
+                    catch (const runtime_error& e) {
+                        throw BitStreamException(e.what(), BitStreamException::INPUT_OUTPUT);
+                    }
 
-        if (r > 0) {
-            memcpy(&bits[start], &_buffer[_position], r);
-            _position += r;
-            start += r;
-            remaining -= (r << 3);
+                    if (hasReadError == true)
+                        throw BitStreamException("Read from bitstream failed", BitStreamException::INPUT_OUTPUT);
+
+                    if (size <= 0)
+                        throw BitStreamException((isEOF == true) ?
+                            "No more data to read in the bitstream" : "Read from bitstream failed",
+                            (isEOF == true) ? BitStreamException::END_OF_STREAM : BitStreamException::INPUT_OUTPUT);
+
+                    _read += (int64(size) << 3);
+                    start += uint(size);
+                    remBytes -= uint(size);
+                    remaining -= (uint(size) << 3);
+
+                    if (isEOF == true)
+                        break;
+                }
+            }
+
+            while (remBytes > 0) {
+                const int got = readFromInputStream(_bufferSize);
+                const uint copyBytes = min(remBytes, uint(got));
+                memcpy(&bits[start], &_buffer[_position], copyBytes);
+                _position += int(copyBytes);
+                start += copyBytes;
+                remBytes -= copyBytes;
+                remaining -= (copyBytes << 3);
+
+                if (got < int(_bufferSize))
+                    break;
+            }
         }
     }
     else if (remaining >= 64) {
-        // Not kanzi::byte aligned
-        const uint a = _availBits;
-        const uint r = 64 - a;
-
-        while (remaining >= 256) {
-            const uint64 v0 = _current;
-
-            if (_position + 32 > _maxPosition) {
-                _availBits = pullCurrent();
-
-                if (_availBits < r)
-                   throw BitStreamException("No more data to read in the bitstream", BitStreamException::END_OF_STREAM);
-
-                _availBits -= r;
-                BigEndian::writeLong64(&bits[start], (v0 << r) | (_current >> _availBits));
-                start += 8;
-                remaining -= 64;
-                continue;
-            }
-
-            const uint bytes = min((remaining >> 8) << 5,
-                uint((_maxPosition + 1 - _position) >> 5) << 5);
-            const kanzi::byte* src = &_buffer[_position];
-            kanzi::byte* dst = &bits[start];
-            uint64 current = _current;
-
-            for (uint offset = 0; offset < bytes; offset += 32) {
-                const uint64 v1 = BigEndian::readLong64(&src[offset]);
-                const uint64 v2 = BigEndian::readLong64(&src[offset + 8]);
-                const uint64 v3 = BigEndian::readLong64(&src[offset + 16]);
-                const uint64 v4 = BigEndian::readLong64(&src[offset + 24]);
-                BigEndian::writeLong64(&dst[offset], (current << r) | (v1 >> a));
-                BigEndian::writeLong64(&dst[offset + 8], (v1 << r) | (v2 >> a));
-                BigEndian::writeLong64(&dst[offset + 16], (v2 << r) | (v3 >> a));
-                BigEndian::writeLong64(&dst[offset + 24], (v3 << r) | (v4 >> a));
-                current = v4;
-            }
-
-            _current = current;
-            _position += bytes;
-            start += bytes;
-            remaining -= bytes << 3;
+        // Drain whole bytes from _current so _availBits is in [1..7]
+        while (_availBits >= 8) {
+            _availBits -= 8;
+            bits[start++] = kanzi::byte(_current >> _availBits);
+            remaining -= 8;
         }
 
-        while (remaining >= 64) {
-            const uint64 v = _current;
-            _availBits = pullCurrent();
+        const uint shr = _availBits;
+        const uint shl = 8 - shr;
+        uint remBytes = remaining >> 3;
 
-            if (_availBits < r)
-               throw BitStreamException("No more data to read in the bitstream", BitStreamException::END_OF_STREAM);
+        while (remBytes > 0) {
+            if (_position > _maxPosition)
+                readFromInputStream(_bufferSize);
 
-            _availBits -= r;
-            BigEndian::writeLong64(&bits[start], (v << r) | (_current >> _availBits));
-            start += 8;
-            remaining -= 64;
+            const uint availBytes = uint(_maxPosition + 1 - _position);
+            const uint n = min(remBytes, availBytes);
+            const kanzi::byte* src = &_buffer[_position];
+            kanzi::byte* dst = &bits[start];
+
+            dst[0] = kanzi::byte((uint(uint8(_current)) << shl) | (uint(uint8(src[0])) >> shr));
+
+            if (n > 1)
+                shiftCopyBytes(&dst[1], &src[0], &src[1], n - 1, shl, shr);
+
+            _current = uint64(uint8(src[n - 1]));
+            _position += int(n);
+            start += n;
+            remBytes -= n;
+            remaining -= (n << 3);
         }
     }
 
