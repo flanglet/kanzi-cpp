@@ -56,7 +56,7 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
     Global::DataType dt = Global::UNDEFINED;
-    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQ/TPAQX
+    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQX
 
     if (_pCtx != nullptr) {
         dt = (Global::DataType) _pCtx->getInt("dataType", Global::UNDEFINED);
@@ -67,7 +67,7 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         std::string entropyType = _pCtx->getString("entropy");
         transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
 
-        if ((entropyType == "TPAQ") || (entropyType == "TPAQX"))
+        if ((entropyType == "TPAQX"))
             minRun = RUN_THRESHOLD + 1;
     }
 
@@ -355,7 +355,7 @@ bool RLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw invalid_argument("RLT: Invalid output block");
 
-    if (input._index + count > input._length)
+    if ((count < 0) || (count > input._length - input._index))
         return false;
 
     const kanzi::byte* src = &input._array[input._index];
