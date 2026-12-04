@@ -471,7 +471,7 @@ bool AliasCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw invalid_argument("Alias codec: Invalid output block");
 
-    if (input._index + count > input._length)
+    if ((count < 0) || (count > input._length - input._index))
         return false;
 
     kanzi::byte* dst = &output._array[output._index];
