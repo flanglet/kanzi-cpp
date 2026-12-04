@@ -64,7 +64,7 @@ limitations under the License.
     */
    struct cData {
        char transform[64];          /* name of transforms [None|PACK|BWT|BWTS|LZ|LZX|LZP|ROLZ|ROLZX]
-                                                          [RLT|ZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|DNA] */
+                                                          [RLT|ZRLT|FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|DNA] */
        char entropy[16];            /* name of entropy codec [None|Huffman|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM] */
        size_t blockSize;            /* size of block in bytes */
        unsigned int jobs;           /* max number of concurrent tasks */

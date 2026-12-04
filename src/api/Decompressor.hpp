@@ -68,7 +68,7 @@ limitations under the License.
 
        // Optional fields: only required if headerless is true
        char transform[64];           /* name of transforms [None|PACK|BWT|BWTS|LZ|LZX|LZP|ROLZ|ROLZX]
-                                                       [RLT|ZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|DNA] */
+                                                       [RLT|ZRLT|FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|DNA] */
        char entropy[16];             /* name of entropy codec [None|Huffman|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM] */
        unsigned int blockSize;       /* size of block in bytes */
        size_t originalSize;          /* size of original file in bytes */
