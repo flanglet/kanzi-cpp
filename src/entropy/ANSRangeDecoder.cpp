@@ -140,7 +140,7 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
                         _symbols[k << 8]._freq = 0;
                     }
                 }
-                else if (_symbols[k << 8]._freq != uint16(scale - 1)) {
+                else {
                     memset(&_f2s[k << _logRange], 0, size_t(scale));
                     _symbols[k << 8].reset(0, scale, _logRange);
                 }
