@@ -375,7 +375,12 @@ namespace kanzi
 
 #ifdef CONCURRENCY_ENABLED
       // Cancel any in-flight decode pipeline tied to the previous position.
-      STORE_ATOMIC(_blockId, CANCEL_TASKS_ID);
+      {
+         std::lock_guard<std::mutex> lock(_blockMutex);
+         STORE_ATOMIC(_blockId, CANCEL_TASKS_ID);
+      }
+
+      _blockCondition.notify_all();
 
       // Drain futures so no task can still consume the old underlying bitstream.
       for (int i = 0; i < _jobs; i++) {

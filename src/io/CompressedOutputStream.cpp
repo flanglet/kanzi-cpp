@@ -666,12 +666,15 @@ void EncodingTask<T>::fetchAddProcessedBlockId()
 #ifdef CONCURRENCY_ENABLED
     {
         std::lock_guard<std::mutex> lock(*_blockMutex);
-        FETCH_ADD_ATOMIC(*_processedBlockId, 1);
+
+        if (LOAD_ATOMIC(*_processedBlockId) != CompressedOutputStream::CANCEL_TASKS_ID)
+            FETCH_ADD_ATOMIC(*_processedBlockId, 1);
     }
 
     _blockCondition->notify_all();
 #else
-    FETCH_ADD_ATOMIC(*_processedBlockId, 1);
+    if (LOAD_ATOMIC(*_processedBlockId) != CompressedOutputStream::CANCEL_TASKS_ID)
+        FETCH_ADD_ATOMIC(*_processedBlockId, 1);
 #endif
 }
 
@@ -995,15 +998,17 @@ T EncodingTask<T>::run()
         const uint lw = (written < 8) ? 3 : uint(Global::log2(uint32(written >> 3)) + 4);
 
 #ifdef CONCURRENCY_ENABLED
-        {
+        int taskId = LOAD_ATOMIC(*_processedBlockId);
+
+        if ((taskId != CompressedOutputStream::CANCEL_TASKS_ID) && (taskId != blockId - 1)) {
             std::unique_lock<std::mutex> lock(*_blockMutex);
-            _blockCondition->wait(lock, [this, blockId]() {
-                const int taskId = LOAD_ATOMIC(*_processedBlockId);
+            _blockCondition->wait(lock, [this, blockId, &taskId]() {
+                taskId = LOAD_ATOMIC(*_processedBlockId);
                 return (taskId == CompressedOutputStream::CANCEL_TASKS_ID) || (taskId == blockId - 1);
             });
         }
 
-        if (LOAD_ATOMIC(*_processedBlockId) == CompressedOutputStream::CANCEL_TASKS_ID)
+        if (taskId == CompressedOutputStream::CANCEL_TASKS_ID)
             return T(blockId, 0, "Canceled");
 #endif
 

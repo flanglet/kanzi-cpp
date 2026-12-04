@@ -199,8 +199,8 @@ CompressedInputStream::CompressedInputStream(InputStream& is, Context& ctx, bool
                 _outputSize = 0; // not provided
         }
 
-        const int nbBlocks = int((_outputSize + int64(_blockSize - 1)) / int64(_blockSize));
-        _nbInputBlocks = min(nbBlocks, MAX_CONCURRENCY - 1);
+        const int64 nbBlocks = (_outputSize + int64(_blockSize - 1)) / int64(_blockSize);
+        _nbInputBlocks = int(min(nbBlocks, int64(MAX_CONCURRENCY - 1)));
 
         checksum = ctx.getInt("checksum", 0);
 
@@ -461,6 +461,9 @@ istream& CompressedInputStream::read(char* data, streamsize length)
 
     try {
         while (remaining > 0) {
+            if (LOAD_ATOMIC(_closed) == 1)
+                throw ios_base::failure("Stream closed");
+
             // Reuse _get(0) logic implicitly
             if (LOAD_ATOMIC(_initialized) == 0) {
                  readHeader();
@@ -639,8 +642,8 @@ void CompressedInputStream::readHeader()
         if (_parentCtx != nullptr)
             _parentCtx->putLong("outputSize", _outputSize);
 
-        const int nbBlocks = int((_outputSize + int64(_blockSize - 1)) / int64(_blockSize));
-        _nbInputBlocks = min(nbBlocks, MAX_CONCURRENCY - 1);
+        const int64 nbBlocks = (_outputSize + int64(_blockSize - 1)) / int64(_blockSize);
+        _nbInputBlocks = int(min(nbBlocks, int64(MAX_CONCURRENCY - 1)));
     }
 
     if (bsVersion >= 6) {
@@ -810,12 +813,15 @@ void DecodingTask<T>::storeProcessedBlockId(int value)
 #ifdef CONCURRENCY_ENABLED
     {
         std::lock_guard<std::mutex> lock(*_blockMutex);
-        STORE_ATOMIC(*_processedBlockId, value);
+
+        if (LOAD_ATOMIC(*_processedBlockId) != CompressedInputStream::CANCEL_TASKS_ID)
+            STORE_ATOMIC(*_processedBlockId, value);
     }
 
     _blockCondition->notify_all();
 #else
-    STORE_ATOMIC(*_processedBlockId, value);
+    if (LOAD_ATOMIC(*_processedBlockId) != CompressedInputStream::CANCEL_TASKS_ID)
+        STORE_ATOMIC(*_processedBlockId, value);
 #endif
 }
 
@@ -924,15 +930,17 @@ T DecodingTask<T>::run()
     short eType = short(_ctx.getInt("eType"));
 
 #ifdef CONCURRENCY_ENABLED
-    {
+    int taskId = LOAD_ATOMIC(*_processedBlockId);
+
+    if ((taskId != CompressedInputStream::CANCEL_TASKS_ID) && (taskId != blockId - 1)) {
         std::unique_lock<std::mutex> lock(*_blockMutex);
-        _blockCondition->wait(lock, [this, blockId]() {
-            const int taskId = LOAD_ATOMIC(*_processedBlockId);
+        _blockCondition->wait(lock, [this, blockId, &taskId]() {
+            taskId = LOAD_ATOMIC(*_processedBlockId);
             return (taskId == CompressedInputStream::CANCEL_TASKS_ID) || (taskId == blockId - 1);
         });
     }
 
-    if (LOAD_ATOMIC(*_processedBlockId) == CompressedInputStream::CANCEL_TASKS_ID) {
+    if (taskId == CompressedInputStream::CANCEL_TASKS_ID) {
         // Skip, an error occurred
         return T(*_data, blockId, 0, 0, 0, "Canceled");
     }
@@ -1005,9 +1013,15 @@ T DecodingTask<T>::run()
 
             read -= (uint64(blockHeader._size) << 3);
         }
-        else if (encodedBlockBytes > uint64((numeric_limits<int>::max)())) {
-            storeProcessedBlockId(CompressedInputStream::CANCEL_TASKS_ID);
-            return T(*_data, blockId, 0, 0, Error::ERR_BLOCK_SIZE, "Invalid block size");
+        else {
+            const uint64 maxLegacyBlockBytes = min(
+                max(uint64(maxTransformedCopySize) + 64, uint64(CompressedInputStream::DEFAULT_BUFFER_SIZE)),
+                uint64((numeric_limits<int>::max)()));
+
+            if (encodedBlockBytes > maxLegacyBlockBytes) {
+                storeProcessedBlockId(CompressedInputStream::CANCEL_TASKS_ID);
+                return T(*_data, blockId, 0, 0, Error::ERR_BLOCK_SIZE, "Invalid block size");
+            }
         }
 
         const uint r = uint(encodedBlockBytes);
@@ -1121,6 +1135,26 @@ T DecodingTask<T>::run()
                 return T(*_data, blockId, 0, checksum1, Error::ERR_BLOCK_SIZE,
                     "Invalid block size");
             }
+        }
+
+        const uint64 checksumSize = (_hasher64 != nullptr) ? 8 :
+            ((_hasher32 != nullptr) ? 4 : 0);
+        const uint64 minEncodedBlockBits = (uint64(blockHeader._size) + checksumSize +
+            (transformedCopy ? uint64(preTransformLength) : uint64(0))) << 3;
+
+        if (encodedBlockLength < minEncodedBlockBits) {
+            storeProcessedBlockId(CompressedInputStream::CANCEL_TASKS_ID);
+
+            if (streamPerTask == true) {
+                try {
+                    DELETE_AND_NULL(InputBitStream, ibs);
+                }
+                catch (...) {
+                }
+            }
+
+            return T(*_data, blockId, 0, checksum1, Error::ERR_BLOCK_SIZE,
+                "Invalid block size");
         }
 
         Event::HashType hashType = Event::NO_HASH;
