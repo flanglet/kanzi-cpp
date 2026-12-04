@@ -188,7 +188,7 @@ int HuffmanDecoder::decodeV6(kanzi::byte block[], uint blkptr, uint count)
     const uint minBufSize = 2 * uint(_chunkSize) + (4 * HUFFMAN_FRAGMENT_GUARD_BYTES);
 
     if (_bufferSize < minBufSize) {
-        kanzi::byte* buffer = new kanzi::byte[minBufSize];
+        kanzi::byte* buffer = new kanzi::byte[minBufSize]();
         delete[] _buffer;
         _buffer = buffer;
         _bufferSize = minBufSize;
@@ -538,7 +538,7 @@ int HuffmanDecoder::decodeOrder1(kanzi::byte block[], uint blkptr, uint count)
         const uint minBufSize = 4 * fragStride;
 
         if (_bufferSize < minBufSize) {
-            kanzi::byte* buffer = new kanzi::byte[minBufSize];
+            kanzi::byte* buffer = new kanzi::byte[minBufSize]();
             delete[] _buffer;
             _buffer = buffer;
             _bufferSize = minBufSize;
