@@ -109,8 +109,12 @@ namespace kanzi {
       uint64 res = _current & ((uint64(1) << _availBits) - 1);
       _availBits = pullCurrent();
 
-      if (_availBits < count)
-          throw BitStreamException("No more data to read in the bitstream", BitStreamException::END_OF_STREAM);
+      while (_availBits < count) {
+          res = (res << _availBits) | _current;
+          count -= _availBits;
+          _availBits = 0;
+          _availBits = pullCurrent();
+      }
 
       _availBits -= count;
       const uint64 tail = (_current >> _availBits) & (uint64(-1) >> (64 - count));
