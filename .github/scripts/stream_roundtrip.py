@@ -187,8 +187,11 @@ def main():
         for name, writer in writers.items():
             writer(samples[name])
 
-        for source in samples.values():
+        for name, source in samples.items():
             source_hash = sha256(source)
+
+            if name == "mixed":
+                mixed_hash = source_hash
 
             for level in range(10):
                 round_trip(kanzi, root, source, source_hash, level, "1m", MIB)
@@ -207,6 +210,7 @@ def main():
         auto_block_size = ((TAIL_SAMPLE_SIZE // jobs) + 63) & ~63
         round_trip(kanzi, root, tail_sample, tail_hash, 5, "auto", auto_block_size, jobs)
         round_trip(kanzi, root, tail_sample, tail_hash, 6, "64k", SMALL_BLOCK_SIZE, jobs)
+        round_trip(kanzi, root, samples["mixed"], mixed_hash, 2, "4k", 4096, jobs)
 
 
 if __name__ == "__main__":
