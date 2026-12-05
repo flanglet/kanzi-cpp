@@ -19,6 +19,9 @@ limitations under the License.
 
 #include "../Context.hpp"
 #include "../Memory.hpp"
+#if __cplusplus >= 201703L
+#include <new>
+#endif
 #include "../Transform.hpp"
 
 // Implementation of a Reduced Offset Lempel Ziv transform
@@ -119,7 +122,7 @@ namespace kanzi {
 
        ROLZCodec1(Context& ctx);
 
-       ~ROLZCodec1() { if (_matches != nullptr) delete[] _matches; }
+       ~ROLZCodec1() { freeMatches(_matches); }
 
        bool forward(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
 
@@ -147,11 +150,31 @@ namespace kanzi {
        int _minMatch;
        uint8 _maskChecks;	   
 
-       int findMatch(const byte buf[], int pos, int end, uint32 hash32, const uint32* matches, const uint8* counter) const;
+       int findMatch(const byte buf[], int pos, int end, uint32 hash32, const uint32* matches, const uint8* counter, uint32 hashMask) const;
 
        int emitLength(byte block[], int length) const;
 
        int readLength(const byte block[], int& idx) const;
+
+       static uint32* allocMatches(size_t n)
+       {
+#if __cplusplus >= 201703L
+           return new (std::align_val_t(64)) uint32[n];
+#else
+           return new uint32[n];
+#endif
+       }
+
+       static void freeMatches(uint32* p)
+       {
+           if (p != nullptr) {
+#if __cplusplus >= 201703L
+               ::operator delete[](p, std::align_val_t(64));
+#else
+               delete[] p;
+#endif
+           }
+       }
    };
 
    // Use CM (ROLZEncoder/ROLZDecoder) to encode/decode literals and matches
@@ -238,9 +261,9 @@ namespace kanzi {
            return uint32((uint64(LittleEndian::readLong64(p)) * HASH) >> 40) & (HASH_SIZE - 1);
        }
 
-       static uint32 hash(const byte* p)
+       static uint32 hash(const byte* p, uint32 mask = uint32(HASH_MASK))
        {
-           return ((uint32(LittleEndian::readInt32(p)) << 8) * HASH) & HASH_MASK;
+           return ((uint32(LittleEndian::readInt32(p)) << 8) * HASH) & mask;
        }
 
        static int emitCopy(byte dst[], int dstIdx, int ref, int matchLen);
@@ -293,14 +316,32 @@ namespace kanzi {
    inline int ROLZCodec::emitCopy(byte buf[], int dstIdx, int ref, int matchLen)
    {
        const int res = dstIdx + matchLen;
+       const int dist = dstIdx - ref;
 
-       if (dstIdx - ref >= 8) {
+       if (dist >= 8) {
+           if (matchLen <= 8) {
+               KANZI_MEM_CP8(&buf[dstIdx], &buf[ref]);
+               return res;
+           }
+
+           if (dist >= 16) {
+               while (matchLen > 16) {
+                   KANZI_MEM_CP16(&buf[dstIdx], &buf[ref]);
+                   ref += 16;
+                   dstIdx += 16;
+                   matchLen -= 16;
+               }
+           }
+
            while (matchLen > 0) {
                KANZI_MEM_CP8(&buf[dstIdx], &buf[ref]);
                ref += 8;
                dstIdx += 8;
                matchLen -= 8;
            }
+       }
+       else if (dist == 1) {
+           memset(&buf[dstIdx], int(buf[ref]), size_t(matchLen));
        }
        else {
            while (matchLen != 0) {

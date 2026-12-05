@@ -18,6 +18,9 @@ limitations under the License.
 #include <sstream>
 #include <streambuf>
 #include "ROLZCodec.hpp"
+#if defined(USE_INTRINSICS) && (defined(__ARM_NEON) || defined(__aarch64__))
+    #include <arm_neon.h>
+#endif
 #include "../Global.hpp"
 #include "../Memory.hpp"
 #include "../bitstream/DefaultInputBitStream.hpp"
@@ -100,7 +103,7 @@ const int ROLZCodec1::MIN_MATCH3 = 3;
 const int ROLZCodec1::MIN_MATCH4 = 4;
 const int ROLZCodec1::MIN_MATCH7 = 7;
 const int ROLZCodec1::MAX_MATCH = MIN_MATCH3 + 65535;
-const int ROLZCodec1::LOG_POS_CHECKS = 4;
+const int ROLZCodec1::LOG_POS_CHECKS = 5;
 
 
 ROLZCodec1::ROLZCodec1(uint logPosChecks) :
@@ -134,26 +137,166 @@ ROLZCodec1::ROLZCodec1(Context& ctx) :
 }
 
 
+#if defined(USE_INTRINSICS) && defined(__AVX2__)
+
+static KANZI_ALWAYS_INLINE uint32 matchTagMask16(const uint32* matches, uint32 hashMask, uint32 hash32)
+{
+    const __m256i mask = _mm256_set1_epi32(int(hashMask));
+    const __m256i target = _mm256_set1_epi32(int(hash32));
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(matches));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(matches + 8));
+    const __m256i c0 = _mm256_cmpeq_epi32(_mm256_and_si256(v0, mask), target);
+    const __m256i c1 = _mm256_cmpeq_epi32(_mm256_and_si256(v1, mask), target);
+    return uint32(_mm256_movemask_ps(_mm256_castsi256_ps(c0)))
+         | (uint32(_mm256_movemask_ps(_mm256_castsi256_ps(c1))) << 8);
+}
+
+#elif defined(USE_INTRINSICS) && defined(__aarch64__)
+
+static KANZI_ALWAYS_INLINE uint32 matchTagMask16(const uint32* matches, uint32 hashMask, uint32 hash32)
+{
+    static const uint8 kBits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint32x4_t vMask = vdupq_n_u32(hashMask);
+    const uint32x4_t vTarget = vdupq_n_u32(hash32);
+    const uint32x4_t eq0 = vceqq_u32(vandq_u32(vld1q_u32(matches),      vMask), vTarget);
+    const uint32x4_t eq1 = vceqq_u32(vandq_u32(vld1q_u32(matches + 4),  vMask), vTarget);
+    const uint32x4_t eq2 = vceqq_u32(vandq_u32(vld1q_u32(matches + 8),  vMask), vTarget);
+    const uint32x4_t eq3 = vceqq_u32(vandq_u32(vld1q_u32(matches + 12), vMask), vTarget);
+    const uint8x16_t hits = vuzp1q_u8(
+        vreinterpretq_u8_u16(vuzp1q_u16(vreinterpretq_u16_u32(eq0), vreinterpretq_u16_u32(eq1))),
+        vreinterpretq_u8_u16(vuzp1q_u16(vreinterpretq_u16_u32(eq2), vreinterpretq_u16_u32(eq3))));
+    uint8x16_t sum = vandq_u8(hits, vld1q_u8(kBits));
+    sum = vpaddq_u8(sum, sum);
+    sum = vpaddq_u8(sum, sum);
+    sum = vpaddq_u8(sum, sum);
+    return uint32(vgetq_lane_u16(vreinterpretq_u16_u8(sum), 0));
+}
+
+#elif defined(USE_INTRINSICS) && defined(__ARM_NEON)
+
+static KANZI_ALWAYS_INLINE uint32 matchTagMask16(const uint32* matches, uint32 hashMask, uint32 hash32)
+{
+    static const uint8 kBits[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint32x4_t vMask = vdupq_n_u32(hashMask);
+    const uint32x4_t vTarget = vdupq_n_u32(hash32);
+    const uint32x4_t eq0 = vceqq_u32(vandq_u32(vld1q_u32(matches),      vMask), vTarget);
+    const uint32x4_t eq1 = vceqq_u32(vandq_u32(vld1q_u32(matches + 4),  vMask), vTarget);
+    const uint32x4_t eq2 = vceqq_u32(vandq_u32(vld1q_u32(matches + 8),  vMask), vTarget);
+    const uint32x4_t eq3 = vceqq_u32(vandq_u32(vld1q_u32(matches + 12), vMask), vTarget);
+    const uint8x16_t hits = vcombine_u8(
+        vmovn_u16(vcombine_u16(vmovn_u32(eq0), vmovn_u32(eq1))),
+        vmovn_u16(vcombine_u16(vmovn_u32(eq2), vmovn_u32(eq3))));
+    const uint8x8_t bitMask = vld1_u8(kBits);
+    uint8x8_t sum = vpadd_u8(vand_u8(vget_low_u8(hits), bitMask),
+                             vand_u8(vget_high_u8(hits), bitMask));
+    sum = vpadd_u8(sum, sum);
+    sum = vpadd_u8(sum, sum);
+    return uint32(vget_lane_u16(vreinterpret_u16_u8(sum), 0));
+}
+
+#else
+
+static KANZI_ALWAYS_INLINE uint32 matchTagMask16(const uint32* matches, uint32 hashMask, uint32 hash32)
+{
+    uint32 m = 0;
+
+    for (int i = 0; i < 16; i++)
+        m |= uint32((matches[i] & hashMask) == hash32) << i;
+
+    return m;
+}
+
+#endif
+
+static KANZI_ALWAYS_INLINE uint32 matchTagMask32(const uint32* matches, uint32 hashMask, uint32 hash32)
+{
+    return matchTagMask16(matches, hashMask, hash32)
+         | (matchTagMask16(matches + 16, hashMask, hash32) << 16);
+}
+
 // return position index (_logPosChecks bits) + length (16 bits) or -1
-int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint32 hash32, const uint32* matches, const uint8* counter) const
+inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint32 hash32, const uint32* matches, const uint8* counter, uint32 hashMask) const
 {
     const int s = int(*counter);
-    const int e = s - _posChecks;
-    prefetchRead(matches);
     const kanzi::byte* curBuf = &buf[pos];
-    int bestLen = 0;
-    int bestIdx = -1;
+    int bestLen = _minMatch - 1;
     const int maxMatch = min(ROLZCodec1::MAX_MATCH, end - pos) - 8;
+
+    if (KANZI_UNLIKELY(maxMatch <= 0))
+        return -1;
+
+    if (KANZI_LIKELY((_posChecks == 32) || (_posChecks == 16))) {
+        uint32 w;
+
+        if (KANZI_LIKELY(_posChecks == 32)) {
+            const uint32 hitMask = matchTagMask32(matches, hashMask, hash32);
+
+            if (hitMask == 0)
+                return -1;
+
+            // Rotate the 32-bit hitMask right by r = (s + 1) & 31 so slot s (newest, d = 0) lands at bit 31
+            // and oldest at bit 0; MSB-first scan visits hits newest-to-oldest (d = 31 ^ b).
+            const uint32 r = uint32(s + 1) & 31;
+            w = (hitMask >> r) | (hitMask << ((32 - r) & 31));
+        }
+        else {
+            const uint32 hitMask = matchTagMask16(matches, hashMask, hash32);
+
+            if (hitMask == 0)
+                return -1;
+
+            // Rotate the 16-bit hitMask right by r = (s + 1) & 15 and place it in the upper 16 bits of w.
+            // Slot s (newest, distance d = 0) lands at bit 31, slot s - 1 (d = 1) at bit 30, ..., and the oldest
+            // slot at bit 16, so scanning MSB-first via Global::_log2(w) visits hits newest-to-oldest (d = 31 ^ b).
+            const uint32 r = uint32(s + 1) & 15;
+            w = (((hitMask >> r) | (hitMask << (16 - r))) & 0xFFFFu) << 16;
+        }
+
+        int bestD = -1;
+
+        while (w != 0) {
+            const int b = Global::_log2(w);
+            const int d = 31 ^ b;
+            w ^= (1u << b);
+            const uint32 ref = matches[(s - d) & _maskChecks] & ~hashMask;
+
+            if (buf[ref + bestLen] != curBuf[bestLen])
+                continue;
+
+            int n = 0;
+
+            while (n < maxMatch) {
+                const int64 diff = LittleEndian::readLong64(&buf[ref + n]) ^ LittleEndian::readLong64(&curBuf[n]);
+
+                if (diff != 0) {
+                    n += (Global::trailingZeros(uint64(diff)) >> 3);
+                    break;
+                }
+
+                n += 8;
+            }
+
+            if (n > bestLen) {
+                bestD = d;
+                bestLen = n;
+            }
+        }
+
+        return (bestD < 0) ? -1 : (bestD << 16) | (bestLen - _minMatch);
+    }
+
+    const int e = s - _posChecks;
+    int bestIdx = -1;
 
     // Check all recorded positions
     for (int i = s; i > e; i--) {
         uint32 ref = matches[i & _maskChecks];
 
         // Hash check may save a memory access ...
-        if ((ref & ROLZCodec::HASH_MASK) != hash32)
+        if ((ref & hashMask) != hash32)
             continue;
 
-        ref &= ~ROLZCodec::HASH_MASK;
+        ref &= ~hashMask;
 
         if (buf[ref + bestLen] != curBuf[bestLen])
             continue;
@@ -239,8 +382,8 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
     if (_mSize == 0) {
        const size_t newSize = size_t(ROLZCodec::HASH_SIZE << _logPosChecks);
-       uint32* matches = new uint32[newSize];
-       delete[] _matches;
+       uint32* matches = allocMatches(newSize);
+       freeMatches(_matches);
        _matches = matches;
        _mSize = newSize;
     }
@@ -258,6 +401,7 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         memset(&_matches[0], 0, sizeof(uint32) * size_t(ROLZCodec::HASH_SIZE << _logPosChecks));
         const int endChunk = min(startChunk + sizeChunk, srcEnd);
         sizeChunk = endChunk - startChunk;
+        const uint32 hashMask = (sizeChunk <= (1 << 20)) ? 0xFFF00000u : ((sizeChunk <= (1 << 22)) ? 0xFFC00000u : ((sizeChunk <= (1 << 23)) ? 0xFF800000u : uint32(ROLZCodec::HASH_MASK)));
         const kanzi::byte* buf = &src[startChunk];
         const kanzi::byte* ref = &src[startChunk - delta];
         int srcIdx = 0;
@@ -273,8 +417,8 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             const uint32 key = (cond == true) ? ROLZCodec::getKey1(&ref[srcIdx]): ROLZCodec::getKey2(&ref[srcIdx]);
             uint8* counter = &_counters[key];
             uint32* matches = &_matches[key << _logPosChecks];
-            uint32 hash32 = ROLZCodec::hash(&buf[srcIdx]);
-            int match = findMatch(buf, srcIdx, sizeChunk, hash32, matches, counter);
+            uint32 hash32 = ROLZCodec::hash(&buf[srcIdx], hashMask);
+            int match = findMatch(buf, srcIdx, sizeChunk, hash32, matches, counter, hashMask);
 
             // Register current position
             *counter = (*counter + 1) & _maskChecks;
@@ -292,8 +436,8 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             const uint32 key2 = (cond == true) ? ROLZCodec::getKey1(&ref[srcIdx1]) : ROLZCodec::getKey2(&ref[srcIdx1]);
             counter = &_counters[key2];
             matches = &_matches[key2 << _logPosChecks];
-            hash32 = ROLZCodec::hash(&buf[srcIdx1]);
-            const int match2 = findMatch(buf, srcIdx1, sizeChunk, hash32, matches, counter);
+            hash32 = ROLZCodec::hash(&buf[srcIdx1], hashMask);
+            const int match2 = findMatch(buf, srcIdx1, sizeChunk, hash32, matches, counter, hashMask);
 
             if ((match2 >= 0) && ((match2 & 0xFFFF) > (match & 0xFFFF))) {
                 // New match is better
@@ -436,7 +580,9 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     kanzi::byte* src = &input._array[input._index];
     const int end = BigEndian::readInt32(&src[0]);
 
-    if ((end <= 4) || (end - 4 > output._length - output._index))
+    const int outputCapacity = output._length - output._index;
+
+    if ((end <= 4) || (end - 4 > outputCapacity))
         return false;
 
     const int dstEnd = end - 4;
@@ -471,8 +617,8 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
     if (_mSize < size_t(ROLZCodec::HASH_SIZE << _logPosChecks)) {
        const size_t newSize = size_t(ROLZCodec::HASH_SIZE << _logPosChecks);
-       uint32* matches = new uint32[newSize];
-       delete[] _matches;
+       uint32* matches = allocMatches(newSize);
+       freeMatches(_matches);
        _matches = matches;
        _mSize = newSize;
     }
@@ -503,6 +649,7 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         tkBuf._index = 0;
         const int endChunk = min(startChunk + sizeChunk, dstEnd);
         sizeChunk = endChunk - startChunk;
+        const int firstLitLen = min(sizeChunk, 8);
         bool onlyLiterals = false;
         int litLenDecoded = 0;
         int tkLen = 0;
@@ -524,7 +671,6 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             tkLen = int(ibs.readBits(32));
             mLenLen = int(ibs.readBits(32));
             mIdxLen = int(ibs.readBits(32));
-            const int firstLitLen = min(sizeChunk, 8);
 
             if ((litLen < 0) || (tkLen < 0) || (mLenLen < 0) || (mIdxLen < 0)) {
                 input._index += srcIdx;
@@ -556,7 +702,7 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             onlyLiterals = tkLen == 0;
             srcIdx += int((ibs.read() + 7) >> 3);
         }
-        catch (const BitStreamException&) {
+        catch (...) {
             delete[] arena;
             throw;
         }
@@ -576,13 +722,17 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
         memset(&_matches[0], 0, sizeof(uint32) * size_t(ROLZCodec::HASH_SIZE << _logPosChecks));
         const bool cond = _minMatch == MIN_MATCH3;
+        const bool fastKey2 = (cond == true) && (delta == 2);
+        const int safeCopyEnd = outputCapacity - 7 - startChunk;
         kanzi::byte* buf = &output._array[output._index];
         const kanzi::byte* refBuf = &output._array[output._index - delta];
         int dstIdx = 0;
-        const int n = min(dstEnd - output._index, 8);
-
-        for (int j = 0; j < n; j++)
+        for (int j = 0; j < firstLitLen; j++)
             buf[dstIdx++] = litBuf._array[litBuf._index++];
+
+        uint32 nextKey = (dstIdx < sizeChunk)
+            ? ((cond == true) ? ROLZCodec::getKey1(&refBuf[dstIdx]) : ROLZCodec::getKey2(&refBuf[dstIdx]))
+            : 0;
 
         // Next chunk
         while (dstIdx < sizeChunk) {
@@ -615,41 +765,89 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             }
 
             if (litLen > 0) {
-                if (KANZI_UNLIKELY(dstIdx + litLen > litBufSize)) {
+                if (KANZI_UNLIKELY(litLen > sizeChunk - dstIdx)) {
                     success = false;
                     goto End;
                 }
 
-                memcpy(&buf[dstIdx], &litBuf._array[litBuf._index], size_t(litLen));
-                int srcInc = 0;
+                const kanzi::byte* const litP = &litBuf._array[litBuf._index];
 
-                if (cond == true) {
-                     for (int k = 0; k < litLen; k++) {
-                        const uint32 key = ROLZCodec::getKey1(&refBuf[dstIdx + k]);
-                        uint8* counter = &_counters[key];
-                        uint32* matches = &_matches[key << _logPosChecks];
-                        *counter = (*counter + 1) & _maskChecks;
-                        matches[*counter] = dstIdx + k;
-                        k += (srcInc >> 6);
-                        srcInc++;
+                if (fastKey2 == true) {
+                    // Register k == 0 using nextKey and read subsequent keys from litP
+                    // to avoid store-to-load forwarding stalls against buf.
+                    uint8* counter0 = &_counters[nextKey];
+                    uint32* matches0 = &_matches[nextKey << _logPosChecks];
+                    *counter0 = (*counter0 + 1) & _maskChecks;
+                    matches0[*counter0] = dstIdx;
+
+                    if (litLen == 1) {
+                        buf[dstIdx] = litP[0];
+                        nextKey = (nextKey >> 8) | (uint32(uint8(litP[0])) << 8);
                     }
-                } else {
-                     for (int k = 0; k < litLen; k++) {
-                        const uint32 key = ROLZCodec::getKey2(&refBuf[dstIdx + k]);
-                        uint8* counter = &_counters[key];
-                        uint32* matches = &_matches[key << _logPosChecks];
-                        *counter = (*counter + 1) & _maskChecks;
-                        matches[*counter] = dstIdx + k;
-                        k += (srcInc >> 6);
-                        srcInc++;
+                    else {
+                        if ((litLen <= 8) && (dstIdx <= safeCopyEnd))
+                            KANZI_MEM_CP8(&buf[dstIdx], litP);
+                        else
+                            memcpy(&buf[dstIdx], litP, size_t(litLen));
+
+                        const uint32 key1 = (nextKey >> 8) | (uint32(uint8(litP[0])) << 8);
+                        uint8* counter1 = &_counters[key1];
+                        uint32* matches1 = &_matches[key1 << _logPosChecks];
+                        *counter1 = (*counter1 + 1) & _maskChecks;
+                        matches1[*counter1] = dstIdx + 1;
+
+                        const int limit = min(litLen, 64);
+
+                        for (int k = 2; k < limit; k++) {
+                            const uint32 key = ROLZCodec::getKey1(&litP[k - 2]);
+                            uint8* counter = &_counters[key];
+                            uint32* matches = &_matches[key << _logPosChecks];
+                            *counter = (*counter + 1) & _maskChecks;
+                            matches[*counter] = dstIdx + k;
+                        }
+
+                        for (int k = 64, srcInc = 64; k < litLen; k++) {
+                            const uint32 key = ROLZCodec::getKey1(&litP[k - 2]);
+                            uint8* counter = &_counters[key];
+                            uint32* matches = &_matches[key << _logPosChecks];
+                            *counter = (*counter + 1) & _maskChecks;
+                            matches[*counter] = dstIdx + k;
+                            k += (srcInc >> 6);
+                            srcInc++;
+                        }
+
+                        nextKey = ROLZCodec::getKey1(&litP[litLen - 2]);
+                    }
+                }
+                else {
+                    memcpy(&buf[dstIdx], litP, size_t(litLen));
+                    int srcInc = 0;
+
+                    if (cond == true) {
+                        for (int k = 0; k < litLen; k++) {
+                            const uint32 key = ROLZCodec::getKey1(&refBuf[dstIdx + k]);
+                            uint8* counter = &_counters[key];
+                            uint32* matches = &_matches[key << _logPosChecks];
+                            *counter = (*counter + 1) & _maskChecks;
+                            matches[*counter] = dstIdx + k;
+                            k += (srcInc >> 6);
+                            srcInc++;
+                        }
+                    } else {
+                        for (int k = 0; k < litLen; k++) {
+                            const uint32 key = ROLZCodec::getKey2(&refBuf[dstIdx + k]);
+                            uint8* counter = &_counters[key];
+                            uint32* matches = &_matches[key << _logPosChecks];
+                            *counter = (*counter + 1) & _maskChecks;
+                            matches[*counter] = dstIdx + k;
+                            k += (srcInc >> 6);
+                            srcInc++;
+                        }
                     }
                 }
 
                 litBuf._index += litLen;
                 dstIdx += litLen;
-
-                if (litLen >= 64)
-                    prefetchRead(&litBuf._array[litBuf._index]);
 
                 if (KANZI_UNLIKELY(dstIdx >= sizeChunk)) {
                     // Last chunk literals not followed by match
@@ -660,25 +858,56 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                     success = false;
                     goto End;
                 }
+
+                if (fastKey2 == false)
+                    nextKey = (cond == true) ? ROLZCodec::getKey1(&refBuf[dstIdx]) : ROLZCodec::getKey2(&refBuf[dstIdx]);
             }
 
             // Sanity check
-            if (KANZI_UNLIKELY(output._index + dstIdx + mLen > dstEnd)) {
+            if (KANZI_UNLIKELY(mLen > sizeChunk - dstIdx)) {
                 success = false;
                 goto End;
             }
 
             const uint8 mIdx = uint8(mIdxBuf._array[mIdxBuf._index++]);
-            const uint32 key = (cond == true) ? ROLZCodec::getKey1(&refBuf[dstIdx]) : ROLZCodec::getKey2(&refBuf[dstIdx]);
+            const uint32 key = nextKey;
             uint32* matches = &_matches[key << _logPosChecks];
             const int32 ref = matches[(_counters[key] - mIdx) & _maskChecks];
             _counters[key] = (_counters[key] + 1) & _maskChecks;
             matches[_counters[key]] = dstIdx;
 
-            if ((dstIdx - ref >= 64) && (mLen >= 64))
-                prefetchRead(&buf[ref + 64]);
+            // Compute nextKey before emitCopy to avoid STLF stalls and overlap
+            // _counters/_matches prefetch with the match copy.
+            const int dist = dstIdx - ref;
 
-            dstIdx = ROLZCodec::emitCopy(buf, dstIdx, ref, mLen);
+            if (KANZI_LIKELY((dist >= mLen) && (mLen >= delta))) {
+                nextKey = (cond == true) ? ROLZCodec::getKey1(&buf[ref + mLen - delta]) : ROLZCodec::getKey2(&buf[ref + mLen - delta]);
+            }
+            else if ((fastKey2 == true) && (dist == 1)) {
+                const uint32 b = uint32(uint8(buf[ref]));
+                nextKey = b | (b << 8);
+            }
+            else {
+                nextKey = 0xFFFFFFFFu;
+            }
+
+            if (KANZI_LIKELY(nextKey != 0xFFFFFFFFu)) {
+                prefetchRead(&_counters[nextKey]);
+                prefetchRead(&_matches[nextKey << _logPosChecks]);
+            }
+
+            if (KANZI_LIKELY(dstIdx + mLen <= safeCopyEnd)) {
+                dstIdx = ROLZCodec::emitCopy(buf, dstIdx, ref, mLen);
+            }
+            else {
+                for (int i = 0; i < mLen; i++)
+                    buf[dstIdx + i] = buf[ref + i];
+
+                dstIdx += mLen;
+            }
+
+            if (KANZI_UNLIKELY((nextKey == 0xFFFFFFFFu) && (dstIdx < sizeChunk)))
+                nextKey = (cond == true) ? ROLZCodec::getKey1(&refBuf[dstIdx]) : ROLZCodec::getKey2(&refBuf[dstIdx]);
         }
 
         // Extra validation that all buffer elements have been consumsed
@@ -1186,6 +1415,6 @@ bool ROLZCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     }
 
     rd.dispose();
-    input._index = srcIdx;
+    input._index += srcIdx;
     return srcIdx == count;
 }
