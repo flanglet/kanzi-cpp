@@ -159,7 +159,8 @@ namespace kanzi {
        static uint32* allocMatches(size_t n)
        {
 #if __cplusplus >= 201703L
-           return new (std::align_val_t(64)) uint32[n];
+           void* storage = ::operator new[](n * sizeof(uint32), std::align_val_t(64));
+           return ::new (storage) uint32[n];
 #else
            return new uint32[n];
 #endif
