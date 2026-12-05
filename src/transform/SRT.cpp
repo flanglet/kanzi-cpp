@@ -207,6 +207,7 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     int buckets[256] = { 0 };
     int bucketEnds[256] = { 0 };
     uint8 r2s[256] = { 0 };
+    bool seen[256] = { false };
 
     for (int i = 0, bucketPos = 0; i < nbSymbols; i++) {
         const uint8 c = symbols[i];
@@ -214,7 +215,13 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         if ((bucketPos < 0) || (bucketPos >= length))
             return false;
 
-        r2s[int(src[bucketPos])] = c;
+        const int rank = int(src[bucketPos]);
+
+        if ((rank >= nbSymbols) || (seen[rank] == true))
+            return false;
+
+        seen[rank] = true;
+        r2s[rank] = c;
         buckets[c] = bucketPos + 1;
         bucketPos += freqs[c];
         bucketEnds[c] = bucketPos;
@@ -284,6 +291,10 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
             dst[i++] = kanzi::byte(c);
             const uint8 r = uint8(src[pos]);
+
+            if (KANZI_UNLIKELY(int(r) >= nbSymbols))
+                return false;
+
             buckets[c] = pos + 1;
 
             if (r <= 8) {
