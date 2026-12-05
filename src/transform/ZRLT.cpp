@@ -146,6 +146,7 @@ bool ZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
     const uint srcEnd = uint(length);
     const uint dstEnd = uint(output._length - output._index);
     uint runLength = 0;
+    uint runStart = 0;
 
     while (true) {
         uint val = uint(src[srcIdx]);
@@ -153,17 +154,25 @@ bool ZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
         if (val <= 1) {
             // Generate the run length bit by bit (but force MSB)
             runLength = 1;
+            runStart = srcIdx;
 
             do {
                 runLength += (runLength + val);
                 srcIdx++;
 
-                if (srcIdx >= srcEnd)
+                if (srcIdx >= srcEnd) {
+                    if (KANZI_UNLIKELY(srcIdx - runStart >= 32))
+                        return false;
+
                     goto End;
+                }
 
                 val = uint(src[srcIdx]);
             }
             while (val <= 1);
+
+            if (KANZI_UNLIKELY(srcIdx - runStart >= 32))
+                return false;
 
             runLength--;
 
