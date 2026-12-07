@@ -62,8 +62,17 @@ BlockDecompressor::BlockDecompressor(const Context& ctx) :
     if (_ctx.has("outputName") == false)
         throw invalid_argument("Missing output name");
 
-    string str = _ctx.getString("outputName");
-    _outputName = (str == "") && (_inputName == "STDIN") ? "STDOUT" : str;
+    string upperInputName = _inputName;
+    transform(upperInputName.begin(), upperInputName.end(), upperInputName.begin(), safeToUpper);
+    _outputName = _ctx.getString("outputName");
+
+    if (_outputName.empty() && (upperInputName == "STDIN"))
+        _outputName = "STDOUT";
+
+#ifndef _WIN32
+    if (_outputName == "/dev/stdout")
+        _outputName = "STDOUT";
+#endif
 
     if (Global::isReservedName(_outputName))
         throw invalid_argument("'" + _outputName + "' is a reserved name");
@@ -164,9 +173,10 @@ int BlockDecompressor::decompress(uint64& inputSize)
     const int from = _ctx.getInt("from", 1);
     InfoPrinter::Type ipt = isInfo ? InfoPrinter::INFO : InfoPrinter::DECOMPRESSION;
     InfoPrinter listener(vl, ipt, cout, max(from, 1));
+    vector<Listener<Event>*> listeners(_listeners);
 
-    if ((vl > 2) || ((isInfo == true) && (vl > 0)))
-        addListener(listener);
+    if ((_verbosity > 2) || (isInfo && (vl > 0)))
+        listeners.push_back(&listener);
 
     int res = 0;
     bool inputIsDir = false;
@@ -193,14 +203,8 @@ int BlockDecompressor::decompress(uint64& inputSize)
 
         if ((buffer.st_mode & S_IFDIR) != 0) {
             inputIsDir = true;
-
-            if ((formattedInName.size() != 0) && (formattedInName[formattedInName.size() - 1] == '.')) {
-                formattedInName.resize(formattedInName.size() - 1);
-            }
-
-            if ((formattedInName.size() != 0) && (formattedInName[formattedInName.size() - 1] != PATH_SEPARATOR)) {
-                formattedInName += PATH_SEPARATOR;
-            }
+            // Use the exact directory prefix produced by createFileList().
+            formattedInName = _inputName;
 
             if ((formattedOutName.size() != 0) && (specialOutput == false)) {
                 if (STAT(formattedOutName.c_str(), &buffer) != 0) {
@@ -270,7 +274,7 @@ int BlockDecompressor::decompress(uint64& inputSize)
 
          _ctx.putString("inputName", iName);
          _ctx.putString("outputName", oName);
-         FileDecompressTask<FileDecompressResult> task(_ctx, _listeners);
+         FileDecompressTask<FileDecompressResult> task(_ctx, listeners);
          FileDecompressResult fdr = task.run();
          res = fdr._code;
          read = fdr._read;
@@ -325,7 +329,7 @@ int BlockDecompressor::decompress(uint64& inputSize)
                 taskCtx.putLong("fileSize", files[i]._size);
                 taskCtx.putString("inputName", iName);
                 taskCtx.putString("outputName", oName);
-                tasks.push_back(new FileDecompressTask<FileDecompressResult>(taskCtx, _listeners));
+                tasks.push_back(new FileDecompressTask<FileDecompressResult>(taskCtx, listeners));
             }
 
             bool doConcurrent = _jobs > 1;
@@ -435,9 +439,6 @@ int BlockDecompressor::decompress(uint64& inputSize)
         ss.str(string());
     }
 
-    if (_verbosity > 2)
-        removeListener(listener);
-
     inputSize += read;
     return res;
 }
@@ -530,12 +531,6 @@ T FileDecompressTask<T>::run()
     transform(str.begin(), str.end(), str.begin(), safeToUpper);
     ofstream* fos = nullptr;
 
-#if defined(WIN32) || defined(_WIN32) || defined(_WIN64)
-    bool checkOutputSize = str != "NUL";
-#else
-    bool checkOutputSize = str != "/DEV/NULL";
-#endif
-
 #define CLEANUP_DECOMP_OS  if ((_os != nullptr) && (_os != &cout)) { \
                               delete _os; \
                               _os = nullptr; \
@@ -543,11 +538,9 @@ T FileDecompressTask<T>::run()
 
     if (str == "NONE") {
         _os = new NullOutputStream();
-        checkOutputSize = false;
     }
     else if (str == "STDOUT") {
         _os = &cout;
-        checkOutputSize = false;
     }
     else {
         try {
@@ -573,24 +566,19 @@ T FileDecompressTask<T>::run()
                     return T(Error::ERR_OVERWRITE_FILE, 0, sserr.str());
                 }
 
-                // Delete output file to ensure consistent performance
-                remove(outputName.c_str());
+                // Recreate regular files for consistent performance. Preserve pipes and devices.
+                if ((buffer.st_mode & S_IFMT) == S_IFREG)
+                    remove(outputName.c_str());
             }
 
             ofstream* ofs = new ofstream(outputName.c_str(), ofstream::out | ofstream::binary);
 
             if (!*ofs) {
                 string errMsg;
+                const size_t idx = outputName.find_last_of(PATH_SEPARATOR);
 
-                if (overwrite == true) {
-                    // Attempt to create the full folder hierarchy to file
-                    string parentDir = outputName;
-                    size_t idx = outputName.find_last_of(PATH_SEPARATOR);
-
-                    if (idx != string::npos)
-                        parentDir.resize(idx);
-
-                    int rmkd = mkdirAll(parentDir);
+                if (overwrite && (idx != string::npos) && (idx != 0)) {
+                    const int rmkd = mkdirAll(outputName.substr(0, idx));
 
                     if ((rmkd == 0) || (rmkd == EEXIST))  {
                         delete ofs;
@@ -755,8 +743,6 @@ T FileDecompressTask<T>::run()
         return T(Error::ERR_UNKNOWN, d, sserr.str());
     }
 
-    uint64 written = 0;
-
     try {
         _os->flush();
 
@@ -765,19 +751,6 @@ T FileDecompressTask<T>::run()
             stringstream sserr;
             sserr << "Failed to flush decompressed output file '" << outputName << "'";
             return T(Error::ERR_WRITE_FILE, d, sserr.str());
-        }
-
-        if (checkOutputSize == true) {
-            const streampos pos = _os->tellp();
-
-            if ((pos == streampos(-1)) || _os->fail() || _os->bad()) {
-                CLEANUP_DECOMP_RESOURCES(d);
-                stringstream sserr;
-                sserr << "Failed to query decompressed output file '" << outputName << "'";
-                return T(Error::ERR_WRITE_FILE, d, sserr.str());
-            }
-
-            written = uint64(pos);
         }
 
         if (fos != nullptr) {
@@ -814,14 +787,14 @@ T FileDecompressTask<T>::run()
 
     // If the whole input stream has been decoded and the original data size is present,
     // check that the output size matches the original data size.
-    if ((checkOutputSize == true) && (_ctx.has("to") == false) && (_ctx.has("from") == false)) {
+    if (!_ctx.has("to") && !_ctx.has("from")) {
         const uint64 outputSize = _ctx.getLong("outputSize", 0);
 
-        if ((outputSize != 0) && (written != outputSize)) {
+        if ((outputSize != 0) && (uint64(read) != outputSize)) {
             delete[] buf;
             stringstream sserr;
             sserr << "Corrupted bitstream: invalid output size (expected " << outputSize;
-            sserr << ", got " << written << ")";
+            sserr << ", got " << read << ")";
             return T(Error::ERR_INVALID_FILE, decoded, sserr.str());
         }
     }
@@ -867,7 +840,7 @@ T FileDecompressTask<T>::run()
 
         if ((verbosity > 1) && (delta > 0)) {
             double b2KiB = double(1000) / double(1024);
-            ss << "Throughput (KiB/s): " << uint(double(read) * b2KiB / delta);
+            ss << "Throughput (KiB/s): " << uint64(double(read) * b2KiB / delta);
             log.println(ss.str(), true);
             ss.str(string());
         }
