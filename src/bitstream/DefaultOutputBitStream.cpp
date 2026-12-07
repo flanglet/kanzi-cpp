@@ -16,20 +16,12 @@ limitations under the License.
 #include <algorithm>
 #include "DefaultOutputBitStream.hpp"
 
-#if defined(__GNUG__) || defined(__clang__)
-    #define BS_RESTRICT __restrict__
-#elif defined(_MSC_VER)
-    #define BS_RESTRICT __restrict
-#else
-    #define BS_RESTRICT
-#endif
-
 using namespace kanzi;
 using namespace std;
 
-static inline void shiftCopyBytesOut(kanzi::byte* BS_RESTRICT dst,
-                                     const kanzi::byte* BS_RESTRICT srcPrev,
-                                     const kanzi::byte* BS_RESTRICT srcNext,
+static inline void shiftCopyBytesOut(kanzi::byte* dst,
+                                     const kanzi::byte* srcPrev,
+                                     const kanzi::byte* srcNext,
                                      uint count, uint shl, uint shr)
 {
     uint k = 0;
