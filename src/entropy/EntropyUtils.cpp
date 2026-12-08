@@ -14,10 +14,10 @@ limitations under the License.
 */
 
 #include <algorithm>
-#include <deque>
 #include <sstream>
 #include "EntropyUtils.hpp"
 #include "../BitStreamException.hpp"
+#include "../Global.hpp"
 
 using namespace kanzi;
 using namespace std;
@@ -30,37 +30,15 @@ const int EntropyUtils::ALPHABET_0 = 1;
 const int EntropyUtils::INCOMPRESSIBLE_THRESHOLD = 973; // 0.95*1024
 
 
-
-class FreqSortData {
-public:
-    uint* _freq;
-    uint8 _symbol;
-
-    FreqSortData(uint* freq, uint8 symbol) :
-         _freq(freq)
-       , _symbol(symbol)
-    {
-    }
-};
-
-struct FreqDataComparator {
-    bool operator()(FreqSortData const& fd1, FreqSortData const& fd2) const
-    {
-        // Decreasing frequency then decreasing symbol
-        int r;
-        return ((r = int(*fd1._freq - *fd2._freq)) == 0) ? fd1._symbol > fd2._symbol: r > 0;
-    }
-};
-
 // alphabet must be sorted in increasing order
 // length = alphabet array length up to 256
 int EntropyUtils::encodeAlphabet(OutputBitStream& obs, const uint alphabet[], int length, int count)
 {
-    // Alphabet length must be a power of 2
-    if ((length & (length - 1)) != 0)
+    // Alphabet length must be a power of 2 in [1..256]
+    if ((length <= 0) || (length > 256) || ((length & (length - 1)) != 0))
         return -1;
 
-    if ((length > 256) || (count > length))
+    if ((count < 0) || (count > length))
         return -1;
 
     if (count == 0) {
@@ -103,19 +81,19 @@ int EntropyUtils::decodeAlphabet(InputBitStream& ibs, uint alphabet[])
 
     // Partial alphabet
     const int lastMask = int(ibs.readBits(5));
-    kanzi::byte masks[32] = { kanzi::byte(0) };
+    kanzi::byte masks[32];
     int count = 0;
 
     // Decode presence flags
     ibs.readBits(masks, 8 * (lastMask + 1));
 
     for (int i = 0; i <= lastMask; i++) {
-        const int n = 8 * i;
+        uint32 m = uint8(masks[i]);
+        const uint n = uint(i << 3);
 
-        for (uint j = 0; j < 8; j++) {
-            const int bit = int(masks[i] >> j) & 1;
-            alphabet[count] = n + j;
-            count += bit;
+        while (m != 0) {
+            alphabet[count++] = n + uint(Global::trailingZeros(m));
+            m &= (m - 1);
         }
     }
 
@@ -130,9 +108,9 @@ int EntropyUtils::decodeAlphabet(InputBitStream& ibs, uint alphabet[])
 // The alphabet and freqs parameters are updated
 int EntropyUtils::normalizeFrequencies(uint freqs[], uint alphabet[], int length, uint totalFreq, uint scale)
 {
-    if (length > 256) {
+    if ((length < 0) || (length > 256)) {
         stringstream ss;
-        ss << "Invalid alphabet size parameter: " << scale << " (must be less than or equal to 256)";
+        ss << "Invalid alphabet size parameter: " << length << " (must be in [0..256])";
         throw invalid_argument(ss.str());
     }
 
@@ -161,25 +139,28 @@ int EntropyUtils::normalizeFrequencies(uint freqs[], uint alphabet[], int length
     uint sumScaledFreq = 0;
     uint sumFreq = 0;
     int idxMax = 0;
+    const uint64 inv = ((uint64(scale) << 32) + uint64(totalFreq >> 1)) / uint64(totalFreq);
 
     // Scale frequencies by squeezing/stretching distribution over complete range
     for (int i = 0; i < length; i++) {
-        alphabet[i] = 0;
         const uint f = freqs[i];
 
         if (f == 0)
             continue;
 
         alphabet[alphabetSize++] = i;
-        const int64 sf = int64(f) * int64(scale);
-        const uint scaledFreq = sf <= int64(totalFreq) ? 1 : uint((sf + (int64(totalFreq) >> 1)) / int64(totalFreq));
+        uint scaledFreq = uint(((uint64(f) * inv) + (uint64(1) << 31)) >> 32);
+
+        if (scaledFreq == 0)
+            scaledFreq = 1;
+
         sumScaledFreq += scaledFreq;
         freqs[i] = scaledFreq;
         sumFreq += f;
         idxMax = (scaledFreq > freqs[idxMax]) ? i : idxMax;
 
         if (sumFreq >= totalFreq)
-           break;
+            break;
     }
 
     if (alphabetSize == 0)
@@ -250,16 +231,18 @@ int EntropyUtils::normalizeFrequencies(uint freqs[], uint alphabet[], int length
 
 int EntropyUtils::writeVarInt(OutputBitStream& obs, uint32 value)
 {
-    uint32 res = 0;
+    uint64 packed = 0;
+    uint bytes = 1;
 
     while (value >= 128) {
-        obs.writeBits(0x80 | (value & 0x7F), 8);
+        packed = (packed << 8) | uint64(0x80 | (value & 0x7F));
         value >>= 7;
-        res++;
+        bytes++;
     }
 
-    obs.writeBits(value, 8);
-    return res;
+    packed = (packed << 8) | uint64(value);
+    obs.writeBits(packed, bytes << 3);
+    return int(bytes);
 }
 
 uint32 EntropyUtils::readVarInt(InputBitStream& ibs)
