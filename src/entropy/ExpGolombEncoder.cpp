@@ -14,10 +14,11 @@ limitations under the License.
 */
 
 #include "ExpGolombEncoder.hpp"
+#include "../Memory.hpp"
 
 using namespace kanzi;
 
-const int ExpGolombEncoder::CACHE[2][256] = {
+const uint16 ExpGolombEncoder::CACHE[2][256] = {
        // Unsigned
        {
           513, 1538, 1539, 2564, 2565, 2566, 2567, 3592, 3593, 3594, 3595, 3596, 3597, 3598, 3599, 4624,
@@ -66,21 +67,35 @@ ExpGolombEncoder::ExpGolombEncoder(OutputBitStream& bitstream, bool sgn)
 int ExpGolombEncoder::encode(const kanzi::byte block[], uint blkptr, uint len)
 {
     const kanzi::byte* buf = &block[blkptr];
-    const uint len8 = len & uint(-8);
+    const uint16* cache = CACHE[_signed];
+    kanzi::byte outBuf[4096];
+    uint outIdx = 0;
+    uint64 bitBuf = 0;
+    uint bitCount = 0;
 
-    for (uint i = 0; i < len8; i += 8) {
-        encodeByte(buf[i]);
-        encodeByte(buf[i+1]);
-        encodeByte(buf[i+2]);
-        encodeByte(buf[i+3]);
-        encodeByte(buf[i+4]);
-        encodeByte(buf[i+5]);
-        encodeByte(buf[i+6]);
-        encodeByte(buf[i+7]);
+    for (uint i = 0; i < len; i++) {
+        const uint emit = cache[uint8(buf[i])];
+        const uint bits = emit >> 9;
+        bitBuf = (bitBuf << bits) | uint64(emit & 0x1FF);
+        bitCount += bits;
+
+        if (bitCount >= 32) {
+            bitCount -= 32;
+            BigEndian::writeInt32(&outBuf[outIdx], int32(bitBuf >> bitCount));
+            outIdx += 4;
+
+            if (outIdx == sizeof(outBuf)) {
+                _bitstream.writeBits(outBuf, sizeof(outBuf) * 8);
+                outIdx = 0;
+            }
+        }
     }
 
-    for (uint i = len8; i < len; i++)
-        encodeByte(buf[i]);
+    if (outIdx > 0)
+        _bitstream.writeBits(outBuf, outIdx * 8);
+
+    if (bitCount > 0)
+        _bitstream.writeBits(bitBuf & ((uint64(1) << bitCount) - 1), bitCount);
 
     return len;
 }

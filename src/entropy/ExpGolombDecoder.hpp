@@ -28,8 +28,6 @@ namespace kanzi
        InputBitStream& _bitstream;
        const bool _signed;
 
-       void flush();
-
        void _dispose() const {}
 
    public:

@@ -25,7 +25,7 @@ namespace kanzi
    class ExpGolombEncoder : public EntropyEncoder
    {
    private:
-       static const int CACHE[2][256];
+       static const uint16 CACHE[2][256];
        OutputBitStream& _bitstream;
        const int _signed;
 
@@ -50,13 +50,7 @@ namespace kanzi
 
    inline void ExpGolombEncoder::encodeByte(byte val)
    {
-       if (val == byte(0)) {
-           // shortcut when input is 0
-           _bitstream.writeBit(1);
-           return;
-       }
-
-       const int emit = CACHE[_signed][uint8(val)];
+       const uint emit = CACHE[_signed][uint8(val)];
        _bitstream.writeBits(emit & 0x1FF, emit >> 9);
    }
 }
