@@ -52,21 +52,41 @@ bool ZRLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
     // ZRLT is only useful when it does not expand its input. Limit the output
     // even when the caller provides extra padding in the destination buffer.
     const uint dstEnd = uint(length);
-    const uint srcEnd4 = (length >= 4) ? uint(length - 4) : uint(0);
     bool res = true;
-    kanzi::byte zeros[4] = { kanzi::byte(0) };
 
     while (srcIdx < srcEnd) {
         if (src[srcIdx] == kanzi::byte(0)) {
             uint runLength = 1;
 
-            while ((srcIdx + runLength < srcEnd4) && (KANZI_MEM_EQ4(&src[srcIdx + runLength], &zeros[0])))
-                runLength += 4;
+            if ((srcIdx + 1 < srcEnd) && (src[srcIdx + 1] == kanzi::byte(0))) {
+                runLength = 2;
 
-            while ((srcIdx + runLength < srcEnd) && src[srcIdx + runLength] == kanzi::byte(0))
-                runLength++;
+                while (srcIdx + runLength + 8 <= srcEnd) {
+                    const uint64 w = uint64(LittleEndian::readLong64(&src[srcIdx + runLength]));
+
+                    if (w != 0) {
+                        runLength += uint(Global::trailingZeros(w) >> 3);
+                        break;
+                    }
+
+                    runLength += 8;
+                }
+
+                while ((srcIdx + runLength < srcEnd) && (src[srcIdx + runLength] == kanzi::byte(0)))
+                    runLength++;
+            }
 
             srcIdx += runLength;
+
+            if (runLength <= 2) {
+                if (KANZI_UNLIKELY(dstIdx >= dstEnd)) {
+                    res = false;
+                    break;
+                }
+
+                dst[dstIdx++] = kanzi::byte(runLength - 1);
+                continue;
+            }
 
             // Encode length
             runLength++;
@@ -152,6 +172,22 @@ bool ZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
         uint val = uint(src[srcIdx]);
 
         if (val <= 1) {
+            if ((srcIdx + 1 < srcEnd) && (uint(src[srcIdx + 1]) > 1)) {
+                const uint rl = 1 + val;
+
+                if (KANZI_UNLIKELY(rl > dstEnd - dstIdx))
+                    return false;
+
+                dst[dstIdx] = kanzi::byte(0);
+
+                if (val != 0)
+                    dst[dstIdx + 1] = kanzi::byte(0);
+
+                dstIdx += rl;
+                srcIdx++;
+                continue;
+            }
+
             // Generate the run length bit by bit (but force MSB)
             runLength = 1;
             runStart = srcIdx;
@@ -180,7 +216,14 @@ bool ZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
                 if (KANZI_UNLIKELY(runLength >= dstEnd - dstIdx))
                     goto End;
 
-                memset(&dst[dstIdx], 0, size_t(runLength));
+                if ((runLength <= 8) && (dstIdx + 8 <= dstEnd)) {
+                    const uint64 z = 0;
+                    memcpy(&dst[dstIdx], &z, 8);
+                }
+                else {
+                    memset(&dst[dstIdx], 0, size_t(runLength));
+                }
+
                 dstIdx += runLength;
                 runLength = 0;
                 continue;
@@ -193,19 +236,28 @@ bool ZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
 
         if (val != 0xFF) {
             const uint startIdx = srcIdx;
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+            const uint64 mask02 = 0x0202020202020202ULL;
+            const uint64 mask01 = 0x0101010101010101ULL;
+            const uint64 mask80 = 0x8080808080808080ULL;
+#else
+            const uint64 mask02 = (uint64(0x02020202U) << 32) | uint64(0x02020202U);
+            const uint64 mask01 = (uint64(0x01010101U) << 32) | uint64(0x01010101U);
+            const uint64 mask80 = (uint64(0x80808080U) << 32) | uint64(0x80808080U);
+#endif
 
-            while ((srcIdx + 4 <= srcEnd) && (dstIdx + 4 <= dstEnd)) {
-                const uint32 word = uint32(LittleEndian::readInt32(&src[srcIdx]));
+            while ((srcIdx + 8 <= srcEnd) && (dstIdx + 8 <= dstEnd)) {
+                const uint64 word = uint64(LittleEndian::readLong64(&src[srcIdx]));
                 // Detect bytes below 2 or equal to 0xFF before lane-wise subtraction.
-                const uint32 invalid = (((word - 0x02020202U) & ~word) |
-                                        ((~word - 0x01010101U) & word)) & 0x80808080U;
+                const uint64 invalid = (((word - mask02) & ~word) |
+                                        ((~word - mask01) & word)) & mask80;
 
                 if (invalid != 0)
                     break;
 
-                LittleEndian::writeInt32(&dst[dstIdx], int32(word - 0x01010101U));
-                srcIdx += 4;
-                dstIdx += 4;
+                LittleEndian::writeLong64(&dst[dstIdx], int64(word - mask01));
+                srcIdx += 8;
+                dstIdx += 8;
             }
 
             if (srcIdx != startIdx) {

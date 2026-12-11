@@ -213,18 +213,49 @@ bool FRZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& ou
     const uint srcEnd = uint(length);
     const uint dstEnd = uint(output._length - output._index);
 
-    // Inverse only needs r2s[256] (s2r is not required when decoding ranks).
-    uint8 r2s[256];
+    // Inverse only needs r2s[256]; keep r2s[0..7] resident in a 64-bit register
+    // to eliminate memory traffic and store-to-load forwarding stalls on hot small ranks.
+    kanzi::byte r2s[256];
 
     for (int i = 0; i < 256; i++)
-        r2s[i] = uint8(i);
+        r2s[i] = kanzi::byte(i);
+
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    static const uint64 KEEP_MASK[8] = {
+        0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFF0000ULL,
+        0xFFFFFFFFFF000000ULL, 0xFFFFFFFF00000000ULL,
+        0xFFFFFF00000000FFULL, 0xFFFF0000000000FFULL,
+        0xFF000000000000FFULL, 0x00000000000000FFULL
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        0x0000000000000000ULL, 0x000000000000FF00ULL,
+        0x0000000000FFFF00ULL, 0x00000000FFFFFF00ULL,
+        0x000000FFFFFF0000ULL, 0x0000FFFFFFFF0000ULL,
+        0x00FFFFFFFFFF0000ULL, 0xFFFFFFFFFFFF0000ULL
+    };
+    uint64 r07 = 0x0706050403020100ULL;
+#else
+    static const uint64 KEEP_MASK[8] = {
+        (uint64(0xFFFFFFFFU) << 32) | 0xFFFFFFFFU, (uint64(0xFFFFFFFFU) << 32) | 0xFFFF0000U,
+        (uint64(0xFFFFFFFFU) << 32) | 0xFF000000U, (uint64(0xFFFFFFFFU) << 32) | 0x00000000U,
+        (uint64(0xFFFFFF00U) << 32) | 0x000000FFU, (uint64(0xFFFF0000U) << 32) | 0x000000FFU,
+        (uint64(0xFF000000U) << 32) | 0x000000FFU, (uint64(0x00000000U) << 32) | 0x000000FFU
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        (uint64(0x00000000U) << 32) | 0x00000000U, (uint64(0x00000000U) << 32) | 0x0000FF00U,
+        (uint64(0x00000000U) << 32) | 0x00FFFF00U, (uint64(0x00000000U) << 32) | 0xFFFFFF00U,
+        (uint64(0x000000FFU) << 32) | 0xFFFF0000U, (uint64(0x0000FFFFU) << 32) | 0xFFFF0000U,
+        (uint64(0x00FFFFFFU) << 32) | 0xFFFF0000U, (uint64(0xFFFFFFFFU) << 32) | 0xFFFF0000U
+    };
+    uint64 r07 = (uint64(0x07060504U) << 32) | uint64(0x03020100U);
+#endif
 
     while (srcIdx < srcEnd) {
         uint val = uint(src[srcIdx]);
 
         // Decode zero-run codes (bytes 0 and 1) directly as repeated emissions of r2s[0].
         if (val <= 1) {
-            const uint8 c0 = r2s[0];
+            const uint8 c0 = uint8(r07);
 
             // Fast path for 1-byte zero-run codes (length 1 or 2) followed by a non-zero rank byte.
             if ((srcIdx + 1 < srcEnd) && (uint(src[srcIdx + 1]) > 1)) {
@@ -266,7 +297,21 @@ bool FRZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& ou
                     if (KANZI_UNLIKELY(runLength > dstEnd - dstIdx))
                         return false;
 
-                    memset(&dst[dstIdx], c0, size_t(runLength));
+                    if ((runLength <= 16) && (dstIdx + 16 <= dstEnd)) {
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+                        const uint64 c8 = uint64(c0) * 0x0101010101010101ULL;
+#else
+                        const uint64 c8 = uint64(c0) * ((uint64(0x01010101U) << 32) | uint64(0x01010101U));
+#endif
+                        memcpy(&dst[dstIdx], &c8, 8);
+
+                        if (runLength > 8)
+                            memcpy(&dst[dstIdx + 8], &c8, 8);
+                    }
+                    else {
+                        memset(&dst[dstIdx], c0, size_t(runLength));
+                    }
+
                     dstIdx += runLength;
                 }
 
@@ -299,22 +344,29 @@ bool FRZRLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& ou
             srcIdx++;
         }
 
-        const uint8 c = r2s[r];
-        dst[dstIdx++] = kanzi::byte(c);
-
-        // Move-Quarter update: shift r2s[pos..r-1] right by 1 without s2r updates.
-        const int pos = r >> 2;
-        const int shiftLen = r - pos;
-
-        if (shiftLen <= 8) {
-            for (int k = r; k > pos; k--)
-                r2s[k] = r2s[k - 1];
+        if (r < 8) {
+            const uint8 c = uint8(r07 >> (r << 3));
+            dst[dstIdx++] = kanzi::byte(c);
+            r07 = (r07 & KEEP_MASK[r]) | ((r07 << 8) & SHIFT_MASK[r]) | (uint64(c) << ((r & 4) << 1));
         }
         else {
-            memmove(&r2s[pos + 1], &r2s[pos], size_t(shiftLen));
-        }
+            const kanzi::byte c = r2s[r];
+            dst[dstIdx++] = c;
 
-        r2s[pos] = c;
+            // Move-Quarter update: shift r2s[pos..r-1] right by 1 without s2r updates.
+            const int pos = r >> 2;
+
+            if (pos < 8) {
+                LittleEndian::writeLong64(r2s, int64(r07));
+                memmove(&r2s[pos + 1], &r2s[pos], size_t(r - pos));
+                r2s[pos] = c;
+                r07 = uint64(LittleEndian::readLong64(r2s));
+            }
+            else {
+                memmove(&r2s[pos + 1], &r2s[pos], size_t(r - pos));
+                r2s[pos] = c;
+            }
+        }
     }
 
     input._index += srcIdx;

@@ -42,35 +42,26 @@ bool SRT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
     // Count symbol frequencies and recover first-appearance order for initial MTF list
     Global::computeHistogram(src, length, freqs, true, false);
-    int firstPos[256];
-    uint8 order[256];
+    int uniqueCount = 0;
+
+    for (int c = 0; c < 256; c++)
+        uniqueCount += (freqs[c] != 0) ? 1 : 0;
+
+    uint8 seen[256] = { 0 };
     int nbOrder = 0;
 
-    for (int c = 0; c < 256; c++) {
-        if (freqs[c] == 0)
-            continue;
+    for (int i = 0; i < length; i++) {
+        const uint8 c = uint8(src[i]);
 
-        const void* p = memchr(src, c, size_t(length));
-        firstPos[c] = int(static_cast<const kanzi::byte*>(p) - src);
-        order[nbOrder++] = uint8(c);
-    }
+        if (seen[c] == 0) {
+            seen[c] = 1;
+            r2s[nbOrder] = c;
+            s2r[c] = uint8(nbOrder);
+            nbOrder++;
 
-    for (int i = 1; i < nbOrder; i++) {
-        const uint8 c = order[i];
-        const int pos = firstPos[c];
-        int j = i - 1;
-
-        while ((j >= 0) && (firstPos[order[j]] > pos)) {
-            order[j + 1] = order[j];
-            j--;
+            if (nbOrder == uniqueCount)
+                break;
         }
-
-        order[j + 1] = c;
-    }
-
-    for (int i = 0; i < nbOrder; i++) {
-        r2s[i] = order[i];
-        s2r[order[i]] = uint8(i);
     }
 
     // init arrays
@@ -227,7 +218,31 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         bucketEnds[c] = bucketPos;
     }
 
-    uint8 c = r2s[0];
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    static const uint64 KEEP_MASK[8] = {
+        0xFFFFFFFFFFFFFF00ULL, 0xFFFFFFFFFFFF0000ULL, 0xFFFFFFFFFF000000ULL, 0xFFFFFFFF00000000ULL,
+        0xFFFFFF0000000000ULL, 0xFFFF000000000000ULL, 0xFF00000000000000ULL, 0x0000000000000000ULL
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        0x0000000000000000ULL, 0x00000000000000FFULL, 0x000000000000FFFFULL, 0x0000000000FFFFFFULL,
+        0x00000000FFFFFFFFULL, 0x000000FFFFFFFFFFULL, 0x0000FFFFFFFFFFFFULL, 0x00FFFFFFFFFFFFFFULL
+    };
+#else
+    static const uint64 KEEP_MASK[8] = {
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFFFF00U), (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFF0000U),
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFF000000U), (uint64(0xFFFFFFFFU) << 32),
+        (uint64(0xFFFFFF00U) << 32), (uint64(0xFFFF0000U) << 32),
+        (uint64(0xFF000000U) << 32), uint64(0)
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        uint64(0), uint64(0x000000FFU), uint64(0x0000FFFFU), uint64(0x00FFFFFFU),
+        uint64(0xFFFFFFFFU), (uint64(0x000000FFU) << 32) | uint64(0xFFFFFFFFU),
+        (uint64(0x0000FFFFU) << 32) | uint64(0xFFFFFFFFU), (uint64(0x00FFFFFFU) << 32) | uint64(0xFFFFFFFFU)
+    };
+#endif
+
+    uint64 r07 = uint64(LittleEndian::readLong64(reinterpret_cast<const kanzi::byte*>(&r2s[0])));
+    uint8 c = uint8(r07);
     kanzi::byte* dst = &output._array[output._index];
 
     // decoding
@@ -283,8 +298,12 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
                         continue;
 
                     nbSymbols--;
-                    memmove(&r2s[0], &r2s[1], size_t(nbSymbols));
-                    c = r2s[0];
+                    r07 = (r07 >> 8) | (uint64(r2s[8]) << 56);
+
+                    if (nbSymbols > 8)
+                        memmove(&r2s[8], &r2s[9], size_t(nbSymbols - 8));
+
+                    c = uint8(r07);
                     continue;
                 }
             }
@@ -297,22 +316,19 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
             buckets[c] = pos + 1;
 
-            if (r <= 8) {
-                if (r >= 1) r2s[0] = r2s[1];
-                if (r >= 2) r2s[1] = r2s[2];
-                if (r >= 3) r2s[2] = r2s[3];
-                if (r >= 4) r2s[3] = r2s[4];
-                if (r >= 5) r2s[4] = r2s[5];
-                if (r >= 6) r2s[5] = r2s[6];
-                if (r >= 7) r2s[6] = r2s[7];
-                if (r >= 8) r2s[7] = r2s[8];
+            if (r < 8) {
+                r07 = (r07 & KEEP_MASK[r]) | ((r07 >> 8) & SHIFT_MASK[r]) | (uint64(c) << (r << 3));
             }
             else {
-                memmove(&r2s[0], &r2s[1], size_t(r));
+                r07 = (r07 >> 8) | (uint64(r2s[8]) << 56);
+
+                if (r > 8)
+                    memmove(&r2s[8], &r2s[9], size_t(r - 8));
+
+                r2s[r] = c;
             }
 
-            r2s[r] = c;
-            c = r2s[0];
+            c = uint8(r07);
         }
         else {
             dst[i++] = kanzi::byte(c);
@@ -321,8 +337,12 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
                 continue;
 
             nbSymbols--;
-            memmove(&r2s[0], &r2s[1], size_t(nbSymbols));
-            c = r2s[0];
+            r07 = (r07 >> 8) | (uint64(r2s[8]) << 56);
+
+            if (nbSymbols > 8)
+                memmove(&r2s[8], &r2s[9], size_t(nbSymbols - 8));
+
+            c = uint8(r07);
         }
     }
 
