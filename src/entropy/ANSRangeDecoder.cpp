@@ -56,22 +56,14 @@ ANSRangeDecoder::ANSRangeDecoder(InputBitStream& bitstream, int order, int chunk
     const uint64 scaledChunkSize = uint64(chunkSize) << (8 * order);
     _chunkSize = uint(min(scaledChunkSize, uint64(MAX_CHUNK_SIZE)));
     _order = order;
-    const int dim = 255 * order + 1;
-    _freqs = new uint[dim * 256];
-    try {
-        _symbols = new ANSDecSymbol[dim * 256];
-        memset(_symbols, 0, sizeof(ANSDecSymbol) * size_t(dim * 256));
-    }
-    catch (...) {
-        delete[] _freqs;
-        throw;
-    }
+    _symbols = nullptr;
     _packed = nullptr;
     _buffer = nullptr;
     _bufferSize = 0;
     _f2s = nullptr;
     _f2sSize = 0;
     _logRange = DEFAULT_LOG_RANGE;
+    memset(_emptyCtx, 0, sizeof(_emptyCtx));
 }
 
 ANSRangeDecoder::~ANSRangeDecoder()
@@ -84,12 +76,11 @@ ANSRangeDecoder::~ANSRangeDecoder()
     if (_f2s != nullptr)
        delete[] _f2s;
 
-    delete[] _freqs;
     delete[] _symbols;
     delete[] _packed;
 }
 
-int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool usePacked)
+int ANSRangeDecoder::decodeHeader(uint alphabet[], bool usePacked)
 {
     _logRange = int(8 + _bitstream.readBits(3));
 
@@ -104,19 +95,27 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
     // Packed tables replace two dependent lookups with one for default ranges.
     const bool packed = usePacked && (((_order == 0) && (_logRange == 12)) || ((_order == 1) && (_logRange == 11)));
 
-    if (!packed && (_f2sSize < (dim << _logRange))) {
-        const int newSize = dim << _logRange;
-        uint8* f2s = new uint8[newSize];
-        delete[] _f2s;
-        _f2s = f2s;
-        _f2sSize = newSize;
-    }
+    if (!packed) {
+        if (_symbols == nullptr) {
+            _symbols = new ANSDecSymbol[dim * 256];
+            memset(_symbols, 0, sizeof(ANSDecSymbol) * size_t(dim * 256));
+        }
 
-    if (packed && (_packed == nullptr))
+        if (_f2sSize < (dim << _logRange)) {
+            const int newSize = dim << _logRange;
+            uint8* f2s = new uint8[newSize];
+            delete[] _f2s;
+            _f2s = f2s;
+            _f2sSize = newSize;
+        }
+    }
+    else if (_packed == nullptr) {
         _packed = new uint32[dim << _logRange];
+    }
 
     const uint scale = 1 << _logRange;
     const int llr = Global::_log2(_logRange) + 1;
+    uint f[256];
 
     for (int k = 0; k < dim; k++) {
         const int alphabetSize = EntropyUtils::decodeAlphabet(_bitstream, alphabet);
@@ -129,15 +128,14 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
             if (_order == 1) {
                 // Empty ANS1 alphabets implicitly model the singleton {0}.
                 if (packed) {
-                    if (_symbols[k << 8]._cumFreq != 0xFFFF) {
+                    if (_emptyCtx[k] == 0) {
                         uint32* dst = &_packed[k << 11];
                         const uint32 base = (scale - 1) << 19;
 
                         for (uint j = 0; j < scale; j++)
                             dst[j] = base + j;
 
-                        _symbols[k << 8]._cumFreq = 0xFFFF;
-                        _symbols[k << 8]._freq = 0;
+                        _emptyCtx[k] = 1;
                     }
                 }
                 else {
@@ -149,7 +147,6 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
             continue;
         }
 
-        uint* f = &frequencies[k << 8];
         const int chkSize = (alphabetSize >= 64) ? 8 : 6;
         uint sum = 0;
 
@@ -193,7 +190,7 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
 
         f[alphabet[0]] = uint(scale - sum);
         sum = 0;
-        ANSDecSymbol* symb = &_symbols[k << 8];
+        ANSDecSymbol* symb = packed ? nullptr : &_symbols[k << 8];
         uint8* freq2sym = packed ? nullptr : &_f2s[k << _logRange];
 
         // Create reverse mapping
@@ -229,10 +226,8 @@ int ANSRangeDecoder::decodeHeader(uint frequencies[], uint alphabet[], bool useP
             sum += freqSym;
         }
 
-        if (packed && (_order == 1)) {
-            symb[0]._cumFreq = 0;
-            symb[0]._freq = 0;
-        }
+        if (packed && (_order == 1))
+            _emptyCtx[k] = 0;
 
         res += alphabetSize;
     }
@@ -249,15 +244,7 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
 
     const uint size = min(uint(_chunkSize), count);
     const uint extra = max(size >> 3, min(size, uint(1 << 16)));
-    const uint minBufSize = size + extra + ANS_PAYLOAD_GUARD;
-
-    if (_bufferSize < minBufSize) {
-        kanzi::byte* buffer = new kanzi::byte[minBufSize];
-        delete[] _buffer;
-        _buffer = buffer;
-        _bufferSize = minBufSize;
-    }
-
+    const uint maxPayloadSize = size + extra;
     const uint end = blkptr + count;
     uint startChunk = blkptr;
     uint alphabet[256];
@@ -265,7 +252,7 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
     while (startChunk < end) {
         const uint sizeChunk = min(uint(_chunkSize), end - startChunk);
         const bool usePacked = (_order == 0) || (sizeChunk >= (1 << 20));
-        const int alphabetSize = decodeHeader(_freqs, alphabet, usePacked);
+        const int alphabetSize = decodeHeader(alphabet, usePacked);
 
         if (alphabetSize == 0)
             return startChunk - blkptr;
@@ -274,7 +261,7 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
             // Shortcut for chunks with only one symbol
             memset(&block[startChunk], alphabet[0], size_t(sizeChunk));
         } else {
-            if (decodeChunk(&block[startChunk], sizeChunk, usePacked) == false)
+            if (decodeChunk(&block[startChunk], sizeChunk, maxPayloadSize, usePacked) == false)
                 return -1;
         }
 
@@ -284,13 +271,22 @@ int ANSRangeDecoder::decode(kanzi::byte block[], uint blkptr, uint count)
     return count;
 }
 
-bool ANSRangeDecoder::decodeChunk(kanzi::byte block[], uint count, bool usePacked)
+bool ANSRangeDecoder::decodeChunk(kanzi::byte block[], uint count, uint maxPayloadSize, bool usePacked)
 {
     // Read chunk size
     const uint sz = uint(EntropyUtils::readVarInt(_bitstream));
 
-    if ((sz >= MAX_CHUNK_SIZE) || (sz > _bufferSize - ANS_PAYLOAD_GUARD))
+    if ((sz >= MAX_CHUNK_SIZE) || (sz > maxPayloadSize))
        return false;
+
+    const uint minBufSize = sz + ANS_PAYLOAD_GUARD;
+
+    if (_bufferSize < minBufSize) {
+        kanzi::byte* buffer = new kanzi::byte[minBufSize];
+        delete[] _buffer;
+        _buffer = buffer;
+        _bufferSize = minBufSize;
+    }
 
     // Read initial ANS states
     uint st0 = uint(_bitstream.readBits(32));

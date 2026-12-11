@@ -62,7 +62,6 @@ namespace kanzi
       static const int MAX_CHUNK_SIZE;
 
       InputBitStream& _bitstream;
-      uint* _freqs;
       uint8* _f2s;
       int _f2sSize;
       ANSDecSymbol* _symbols;
@@ -72,8 +71,9 @@ namespace kanzi
       uint _chunkSize;
       uint _order;
       uint _logRange;
+      uint8 _emptyCtx[256];
 
-      bool decodeChunk(byte block[], uint count, bool usePacked);
+      bool decodeChunk(byte block[], uint count, uint maxPayloadSize, bool usePacked);
 
       template<bool branched>
       uint decodeSymbol(byte*& p, uint& st, const ANSDecSymbol& sym, const int mask) const;
@@ -81,7 +81,7 @@ namespace kanzi
       // The packed order-0 table stores symbol, frequency, and slot offset.
       static uint decodeSymbol(byte*& p, uint st, uint32 entry);
 
-      int decodeHeader(uint frequencies[], uint alphabet[], bool usePacked);
+      int decodeHeader(uint alphabet[], bool usePacked);
 
       void _dispose() const {}
    };

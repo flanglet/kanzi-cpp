@@ -49,7 +49,7 @@ int HuffmanCommon::generateCanonicalCodes(const uint16 sizes[], uint16 codes[], 
             if ((len == 0) || (len > MAX_SYMBOL_SIZE))
                 return -1;
 
-            isSorted &= (int(s) > prev);
+            isSorted &= (int(s) > prev ? 1 : 0);
             prev = int(s);
             offsets[len]++;
         }
