@@ -80,24 +80,71 @@ bool SRT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     output._index += headerSize;
     kanzi::byte* dst = &output._array[output._index];
 
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    static const uint64 KEEP_MASK[8] = {
+        0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFF0000ULL, 0xFFFFFFFFFF000000ULL, 0xFFFFFFFF00000000ULL,
+        0xFFFFFF0000000000ULL, 0xFFFF000000000000ULL, 0xFF00000000000000ULL, 0x0000000000000000ULL
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        0x0000000000000000ULL, 0x000000000000FF00ULL, 0x0000000000FFFF00ULL, 0x00000000FFFFFF00ULL,
+        0x000000FFFFFFFF00ULL, 0x0000FFFFFFFFFF00ULL, 0x00FFFFFFFFFFFF00ULL, 0xFFFFFFFFFFFFFF00ULL
+    };
+    const uint64 ONES = 0x0101010101010101ULL;
+    const uint64 HIGHS = 0x8080808080808080ULL;
+#else
+    static const uint64 KEEP_MASK[8] = {
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFFFFFFU), (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFF0000U),
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFF000000U), (uint64(0xFFFFFFFFU) << 32),
+        (uint64(0xFFFFFF00U) << 32), (uint64(0xFFFF0000U) << 32),
+        (uint64(0xFF000000U) << 32), uint64(0)
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        uint64(0), uint64(0x0000FF00U), uint64(0x00FFFF00U), uint64(0xFFFFFF00U),
+        (uint64(0x000000FFU) << 32) | uint64(0xFFFFFF00U), (uint64(0x0000FFFFU) << 32) | uint64(0xFFFFFF00U),
+        (uint64(0x00FFFFFFU) << 32) | uint64(0xFFFFFF00U), (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFFFF00U)
+    };
+    const uint64 ONES = (uint64(0x01010101U) << 32) | uint64(0x01010101U);
+    const uint64 HIGHS = (uint64(0x80808080U) << 32) | uint64(0x80808080U);
+#endif
+
+    // Keep r2s[0..7] in a register; s2r is only maintained for ranks >= 8.
+    uint64 r07 = uint64(LittleEndian::readLong64(reinterpret_cast<const kanzi::byte*>(&r2s[0])));
+
     // encoding
     for (int i = 0; i < length;) {
         const uint8 c = uint8(src[i]);
-        int r = s2r[c];
         int p = buckets[c];
-        dst[p] = kanzi::byte(r);
-        p++;
 
-        if (r != 0) {
-            do {
-                const uint8 t = r2s[r - 1];
-                r2s[r] = t;
-                s2r[t] = uint8(r);
-                r--;
-            } while (r != 0);
+        if (c == uint8(r07)) {
+            dst[p] = kanzi::byte(0);
+            p++;
+        }
+        else {
+            const uint64 x = r07 ^ (uint64(c) * ONES);
+            const uint64 m = (x - ONES) & ~x & HIGHS;
 
-            r2s[0] = c;
-            s2r[c] = 0;
+            if (m != 0) {
+                const int r = Global::trailingZeros(m) >> 3;
+                dst[p] = kanzi::byte(r);
+                p++;
+                r07 = (r07 & KEEP_MASK[r]) | ((r07 << 8) & SHIFT_MASK[r]) | uint64(c);
+            }
+            else {
+                const int r = s2r[c];
+                dst[p] = kanzi::byte(r);
+                p++;
+                const uint8 evicted = uint8(r07 >> 56);
+                r07 = (r07 << 8) | uint64(c);
+
+                for (int k = r; k > 8; k--) {
+                    const uint8 t = r2s[k - 1];
+                    r2s[k] = t;
+                    s2r[t] = uint8(k);
+                }
+
+                r2s[8] = evicted;
+                s2r[evicted] = 8;
+            }
         }
 
         i++;
@@ -184,11 +231,11 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     if (totalFreq != uint64(dataLength))
         return false;
 
+    if (dataLength > output._length - output._index)
+        return false;
+
     input._index += headerSize;
     length = dataLength;
-
-    if (length > output._length - output._index)
-        return false;
 
     const kanzi::byte* src = &input._array[input._index];
     uint8 symbols[256] = { 0 };

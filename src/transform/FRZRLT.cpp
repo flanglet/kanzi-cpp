@@ -74,13 +74,52 @@ bool FRZRLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& ou
     uint8 r2s[256];
     uint8 s2r[256];
 
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    static const uint64 KEEP_MASK[8] = {
+        0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFF0000ULL, 0xFFFFFFFFFF000000ULL, 0xFFFFFFFF00000000ULL,
+        0xFFFFFF00000000FFULL, 0xFFFF0000000000FFULL, 0xFF000000000000FFULL, 0x00000000000000FFULL
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        0x0000000000000000ULL, 0x000000000000FF00ULL, 0x0000000000FFFF00ULL, 0x00000000FFFFFF00ULL,
+        0x000000FFFFFF0000ULL, 0x0000FFFFFFFF0000ULL, 0x00FFFFFFFFFF0000ULL, 0xFFFFFFFFFFFF0000ULL
+    };
+    static const uint64 LOW_KEEP[8] = {
+        0x0000000000000000ULL, 0x00000000000000FFULL, 0x000000000000FFFFULL, 0x0000000000FFFFFFULL,
+        0x00000000FFFFFFFFULL, 0x000000FFFFFFFFFFULL, 0x0000FFFFFFFFFFFFULL, 0x00FFFFFFFFFFFFFFULL
+    };
+    const uint64 ONES = 0x0101010101010101ULL;
+    const uint64 HIGHS = 0x8080808080808080ULL;
+#else
+    static const uint64 KEEP_MASK[8] = {
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFFFFFFU), (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFF0000U),
+        (uint64(0xFFFFFFFFU) << 32) | uint64(0xFF000000U), (uint64(0xFFFFFFFFU) << 32),
+        (uint64(0xFFFFFF00U) << 32) | uint64(0x000000FFU), (uint64(0xFFFF0000U) << 32) | uint64(0x000000FFU),
+        (uint64(0xFF000000U) << 32) | uint64(0x000000FFU), uint64(0x000000FFU)
+    };
+    static const uint64 SHIFT_MASK[8] = {
+        uint64(0), uint64(0x0000FF00U), uint64(0x00FFFF00U), uint64(0xFFFFFF00U),
+        (uint64(0x000000FFU) << 32) | uint64(0xFFFF0000U), (uint64(0x0000FFFFU) << 32) | uint64(0xFFFF0000U),
+        (uint64(0x00FFFFFFU) << 32) | uint64(0xFFFF0000U), (uint64(0xFFFFFFFFU) << 32) | uint64(0xFFFF0000U)
+    };
+    static const uint64 LOW_KEEP[8] = {
+        uint64(0), uint64(0x000000FFU), uint64(0x0000FFFFU), uint64(0x00FFFFFFU),
+        uint64(0xFFFFFFFFU), (uint64(0x000000FFU) << 32) | uint64(0xFFFFFFFFU),
+        (uint64(0x0000FFFFU) << 32) | uint64(0xFFFFFFFFU), (uint64(0x00FFFFFFU) << 32) | uint64(0xFFFFFFFFU)
+    };
+    const uint64 ONES = (uint64(0x01010101U) << 32) | uint64(0x01010101U);
+    const uint64 HIGHS = (uint64(0x80808080U) << 32) | uint64(0x80808080U);
+#endif
+
     for (int i = 0; i < 256; i++) {
         r2s[i] = uint8(i);
         s2r[i] = uint8(i);
     }
 
+    // Keep r2s[0..7] in a register; s2r is only maintained for ranks >= 8.
+    uint64 r07 = uint64(LittleEndian::readLong64(reinterpret_cast<const kanzi::byte*>(&r2s[0])));
+
     while (srcIdx < srcEnd) {
-        const uint8 c0 = r2s[0];
+        const uint8 c0 = uint8(r07);
 
         // Fast path for rank-0 runs: repeated occurrences of r2s[0] leave rank tables unchanged.
         if (uint8(src[srcIdx]) == c0) {
@@ -151,37 +190,66 @@ bool FRZRLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& ou
         }
 
         // Non-zero rank: encode r in [1..253] as (r + 1), or escape r in [254..255] via 0xFF.
-        const uint8 c = uint8(src[srcIdx]);
-        const int r = int(s2r[c]);
-        const uint needed = (r >= 0xFE) ? uint(2) : uint(1);
+        const uint8 c = uint8(src[srcIdx++]);
+        const uint64 x = r07 ^ (uint64(c) * ONES);
+        const uint64 m = (x - ONES) & ~x & HIGHS;
 
-        if (KANZI_UNLIKELY(needed > dstEnd - dstIdx)) {
-            res = false;
-            break;
-        }
+        if (m != 0) {
+            if (KANZI_UNLIKELY(dstIdx >= dstEnd)) {
+                res = false;
+                break;
+            }
 
-        if (r >= 0xFE) {
-            dst[dstIdx] = kanzi::byte(0xFF);
-            dst[dstIdx + 1] = kanzi::byte(r - 0xFE);
-            dstIdx += 2;
+            const int r = Global::trailingZeros(m) >> 3;
+            dst[dstIdx++] = kanzi::byte(r + 1);
+            r07 = (r07 & KEEP_MASK[r]) | ((r07 << 8) & SHIFT_MASK[r]) | (uint64(c) << ((r >> 2) << 3));
         }
         else {
-            dst[dstIdx++] = kanzi::byte(r + 1);
+            const int r = int(s2r[c]);
+            const uint needed = (r >= 0xFE) ? uint(2) : uint(1);
+
+            if (KANZI_UNLIKELY(needed > dstEnd - dstIdx)) {
+                res = false;
+                break;
+            }
+
+            if (r >= 0xFE) {
+                dst[dstIdx] = kanzi::byte(0xFF);
+                dst[dstIdx + 1] = kanzi::byte(r - 0xFE);
+                dstIdx += 2;
+            }
+            else {
+                dst[dstIdx++] = kanzi::byte(r + 1);
+            }
+
+            // Move-Quarter update: promote c from rank r to pos = r >> 2.
+            const int pos = r >> 2;
+
+            if (pos < 8) {
+                const uint8 evicted = uint8(r07 >> 56);
+                const uint64 lk = LOW_KEEP[pos];
+                r07 = (r07 & lk) | ((r07 & ~lk) << 8) | (uint64(c) << (pos << 3));
+
+                for (int k = r; k > 8; k--) {
+                    const uint8 prev = r2s[k - 1];
+                    r2s[k] = prev;
+                    s2r[prev] = uint8(k);
+                }
+
+                r2s[8] = evicted;
+                s2r[evicted] = 8;
+            }
+            else {
+                for (int k = r; k > pos; k--) {
+                    const uint8 prev = r2s[k - 1];
+                    r2s[k] = prev;
+                    s2r[prev] = uint8(k);
+                }
+
+                r2s[pos] = c;
+                s2r[c] = uint8(pos);
+            }
         }
-
-        srcIdx++;
-
-        // Move-Quarter update: promote c from rank r to pos = r >> 2 (r = 1..3 go to rank 0).
-        const int pos = r >> 2;
-
-        for (int k = r; k > pos; k--) {
-            const uint8 prev = r2s[k - 1];
-            r2s[k] = prev;
-            s2r[prev] = uint8(k);
-        }
-
-        r2s[pos] = c;
-        s2r[c] = uint8(pos);
     }
 
     input._index += srcIdx;
