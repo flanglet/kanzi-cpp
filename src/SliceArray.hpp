@@ -18,6 +18,7 @@ limitations under the License.
 #define knz_SliceArray
 
 #include <cstddef>
+#include <cstring>
 #include "ScratchAllocator.hpp"
 
 namespace kanzi
@@ -51,6 +52,8 @@ namespace kanzi
       static bool isValid(const SliceArray& sa);
       static void releaseBuffer(SliceArray& sa, ScratchAllocator* allocator = nullptr);
       static void ensureCapacity(SliceArray& sa, int requiredSize, ScratchAllocator* allocator = nullptr);
+      // Preserve the first _index elements. Requires a trivially copyable element type.
+      static void growBuffer(SliceArray& sa, int requiredSize, ScratchAllocator* allocator = nullptr);
    };
 
    template <class T>
@@ -88,6 +91,23 @@ namespace kanzi
                : new T[requiredSize];
            sa._length = requiredSize;
        }
+   }
+
+   template <class T>
+   inline void SliceArray<T>::growBuffer(SliceArray& sa, int requiredSize, ScratchAllocator* allocator) {
+       if (requiredSize <= 0 || ((sa._array != nullptr) && (sa._length >= requiredSize)))
+           return;
+
+       SliceArray tmp(nullptr, 0);
+       ensureCapacity(tmp, requiredSize, allocator);
+
+       if ((sa._array != nullptr) && (sa._index > 0))
+           std::memcpy(tmp._array, sa._array, std::size_t(sa._index) * sizeof(T));
+
+       SliceArray old(sa._array, sa._length);
+       sa._array = tmp._array;
+       sa._length = tmp._length;
+       releaseBuffer(old, allocator);
    }
 
 #if __cplusplus < 201103L
