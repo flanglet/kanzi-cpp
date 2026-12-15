@@ -91,6 +91,7 @@ LIB_COMMON_SOURCES=Global.cpp \
 	transform/TextCodec.cpp \
 	transform/UTFCodec.cpp \
 	transform/EXECodec.cpp \
+	transform/FRZRLT.cpp \
 	transform/ZRLT.cpp
 
 LIB_COMP_SOURCES=api/Compressor.cpp \

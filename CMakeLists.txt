@@ -97,6 +97,7 @@ set(LIB_COMMON_SOURCES
     ${SRC_DIR}/transform/TextCodec.cpp
     ${SRC_DIR}/transform/UTFCodec.cpp
     ${SRC_DIR}/transform/EXECodec.cpp
+    ${SRC_DIR}/transform/FRZRLT.cpp
     ${SRC_DIR}/transform/ZRLT.cpp
 )
 
