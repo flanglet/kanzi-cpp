@@ -120,6 +120,7 @@ namespace kanzi
    {
    private:
        static const int SS_INSERTIONSORT_THRESHOLD;
+       static const int SS_RADIXSORT_THRESHOLD;
        static const int SS_BLOCKSIZE;
        static const int SS_MISORT_STACKSIZE;
        static const int SS_SMERGE_STACKSIZE;
@@ -135,6 +136,8 @@ namespace kanzi
        Stack* _mergeStack;
        int _bucketA[256];
        int _bucketB[65536];
+       int _ssTmp[8192];
+       uint8 _ssKeys[8192];
 
 
        void constructSuffixArray(int bucketA[], int bucketB[], int n, int m);

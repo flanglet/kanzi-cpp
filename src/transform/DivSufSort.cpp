@@ -22,8 +22,9 @@ using namespace kanzi;
 
 
 const int DivSufSort::SS_INSERTIONSORT_THRESHOLD = 16;
+const int DivSufSort::SS_RADIXSORT_THRESHOLD = 24;
 const int DivSufSort::SS_BLOCKSIZE = 8192;
-const int DivSufSort::SS_MISORT_STACKSIZE = 16;
+const int DivSufSort::SS_MISORT_STACKSIZE = 4096;
 const int DivSufSort::SS_SMERGE_STACKSIZE = 32;
 const int DivSufSort::TR_STACKSIZE = 64;
 const int DivSufSort::TR_INSERTIONSORT_THRESHOLD = 16;
@@ -1171,6 +1172,111 @@ void DivSufSort::ssMultiKeyIntroSort(int pa, int first, int last, int depth)
 
         const int idx = depth;
         const uint8* p = &_buffer[idx];
+
+        // 1-pass MSD radix sort for partitions >= SS_RADIXSORT_THRESHOLD
+        if ((limit > 0) && (last - first >= SS_RADIXSORT_THRESHOLD) &&
+            (last - first <= SS_BLOCKSIZE) && (_ssStack->size() + 256 < SS_MISORT_STACKSIZE)) {
+            const int n = last - first;
+            int* const sa = &_sa[first];
+            uint16 counts[256];
+            memset(counts, 0, sizeof(counts));
+            const int prevByte = p[sapa[sa[0]] - 1];
+            uint8 minC = 255;
+            uint8 maxC = 0;
+
+            for (int i = 0; i < n; i++) {
+                const uint8 k = p[sapa[sa[i]]];
+                _ssKeys[i] = k;
+                counts[k]++;
+
+                if (k < minC)
+                    minC = k;
+
+                if (k > maxC)
+                    maxC = k;
+            }
+
+            if (minC == maxC) {
+                if (prevByte < int(minC)) {
+                    first = ssPartition(pa, first, last, depth);
+                    limit = ssIlg(last - first);
+                }
+                else {
+                    limit++;
+                }
+
+                depth++;
+                continue;
+            }
+
+            uint16 pos[256];
+            uint16 sum = 0;
+
+            for (int c = minC; c <= int(maxC); c++) {
+                pos[c] = sum;
+                sum = uint16(sum + counts[c]);
+            }
+
+            for (int i = 0; i < n; i++)
+                _ssTmp[pos[_ssKeys[i]]++] = sa[i];
+
+            memcpy(sa, _ssTmp, size_t(n) * sizeof(int));
+
+            int cur = first;
+            int maxStart = -1;
+            int maxEnd = -1;
+            int maxLen = 0;
+
+            for (int c = minC; c <= int(maxC); c++) {
+                const int cnt = counts[c];
+
+                if (cnt > 1) {
+                    int bStart = cur;
+                    const int bEnd = cur + cnt;
+
+                    if (prevByte < c)
+                        bStart = ssPartition(pa, bStart, bEnd, depth);
+
+                    const int bLen = bEnd - bStart;
+
+                    if (bLen > 1) {
+                        if (bLen > maxLen) {
+                            if (maxLen > 1)
+                                _ssStack->push(maxStart, maxEnd, depth + 1, ssIlg(maxLen), 0);
+
+                            maxStart = bStart;
+                            maxEnd = bEnd;
+                            maxLen = bLen;
+                        }
+                        else {
+                            _ssStack->push(bStart, bEnd, depth + 1, ssIlg(bLen), 0);
+                        }
+                    }
+                }
+
+                cur += cnt;
+            }
+
+            if (maxLen > 1) {
+                first = maxStart;
+                last = maxEnd;
+                depth++;
+                limit = ssIlg(maxLen);
+            }
+            else {
+                const StackElement* se = _ssStack->pop();
+
+                if (se == nullptr)
+                    return;
+
+                first = se->_a;
+                last = se->_b;
+                depth = se->_c;
+                limit = se->_d;
+            }
+
+            continue;
+        }
 
         if (limit == 0)
             ssHeapSort(idx, pa, first, last - first);
