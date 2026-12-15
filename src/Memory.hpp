@@ -459,5 +459,14 @@ public:
     static void writeInt16(byte* p, int16 v)  { writeEndian<int16, false>(p, v); }
 };
 
+// Clear ownership before delete so a throwing destructor cannot leave a
+// dangling non-null pointer for later cleanup.
+template <typename T>
+inline void deleteAndNull(T*& ptr) {
+    T* tmp = ptr;
+    ptr = nullptr;
+    delete tmp;
+}
+
 } // namespace kanzi
 #endif
