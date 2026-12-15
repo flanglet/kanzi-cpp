@@ -27,6 +27,7 @@ limitations under the License.
 #include "BWTBlockCodec.hpp"
 #include "BWTS.hpp"
 #include "EXECodec.hpp"
+#include "FRZRLT.hpp"
 #include "FSDCodec.hpp"
 #include "LZCodec.hpp"
 #include "NullTransform.hpp"
@@ -69,14 +70,16 @@ namespace kanzi {
             DNA_TYPE = 19, // DNA Alias Codec
             LZF_TYPE = 20, // Lempel Ziv Fast
             LZPX_TYPE = 21, // Lempel Ziv Predict Extra
-            RESERVED5 = 22, // Reserved
+            FRZRLT_TYPE = 22, // Fused Rank Zero Run Length
             RESERVED6 = 23, // Reserved
             RESERVED7 = 24, // Reserved
             RESERVED8 = 25, // Reserved
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
             RESERVED9 = 26, // Reserved
+            RESERVED10 = 27, // Reserved
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+            RESERVED11 = 28, // Reserved
 #else
-            RESERVED9 = 26 // Reserved
+            RESERVED11 = 28 // Reserved
 #endif
         };
 
@@ -173,6 +176,9 @@ namespace kanzi {
         if (name == "ZRLT")
             return ZRLT_TYPE;
 
+        if (name == "FRZRLT")
+            return FRZRLT_TYPE;
+
         if (name == "RLT")
             return RLT_TYPE;
 
@@ -264,8 +270,8 @@ namespace kanzi {
                 transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
 
                 // Select text encoding based on entropy codec.
-                if ((entropyType == "NONE") || (entropyType == "ANS0") ||
-                   (entropyType == "HUFFMAN") || (entropyType == "RANGE"))
+                if ((entropyType == "NONE") || (entropyType == "ANS") || (entropyType == "ANS0") ||
+                   (entropyType == "HUFFMAN") || (entropyType == "HUFFMAN0") || (entropyType == "RANGE"))
                     textCodecType = 2;
             }
 
@@ -305,8 +311,8 @@ namespace kanzi {
                 transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
 
                 // Select LZPX type based on entropy codec.
-                if ((entropyType == "NONE") || (entropyType == "ANS0") ||
-                   (entropyType == "HUFFMAN") || (entropyType == "RANGE"))
+                if ((entropyType == "NONE") || (entropyType == "ANS") || (entropyType == "ANS0") ||
+                   (entropyType == "HUFFMAN") || (entropyType == "HUFFMAN0") || (entropyType == "RANGE"))
                     lzpxType = 2;
             }
 
@@ -330,6 +336,9 @@ namespace kanzi {
 
         case ZRLT_TYPE:
             return new ZRLT(ctx);
+
+        case FRZRLT_TYPE:
+            return new FRZRLT(ctx);
 
         case RLT_TYPE:
             return new RLT(ctx);
@@ -418,6 +427,9 @@ namespace kanzi {
 
         case ZRLT_TYPE:
             return "ZRLT";
+
+        case FRZRLT_TYPE:
+            return "FRZRLT";
 
         case RLT_TYPE:
             return "RLT";
