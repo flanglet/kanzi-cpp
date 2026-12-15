@@ -56,11 +56,32 @@ namespace kanzi {
        Context(const Context& c, ThreadPool* p) : _map(c._map), _pool(p), _allocator(c._allocator) {}
        Context(const Context& c, ThreadPool* p, ScratchAllocator* a) : _map(c._map), _pool(p), _allocator(a) {}
        Context& operator=(const Context& c) = default;
+   #if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+       Context(Context&& c) noexcept : _map(std::move(c._map)), _pool(c._pool), _allocator(c._allocator) {}
+       Context& operator=(Context&& c) noexcept {
+           if (this != &c) {
+               _map = std::move(c._map);
+               _pool = c._pool;
+               _allocator = c._allocator;
+           }
+           return *this;
+       }
+   #endif
    #else
        Context(ScratchAllocator* a = nullptr) : _allocator(a) {}
        Context(const Context& c) : _map(c._map), _allocator(c._allocator) {}
        Context(const Context& c, ScratchAllocator* a) : _map(c._map), _allocator(a) {}
        Context& operator=(const Context& c) { _map = c._map; _allocator = c._allocator; return *this; }
+   #if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+       Context(Context&& c) noexcept : _map(std::move(c._map)), _allocator(c._allocator) {}
+       Context& operator=(Context&& c) noexcept {
+           if (this != &c) {
+               _map = std::move(c._map);
+               _allocator = c._allocator;
+           }
+           return *this;
+       }
+   #endif
    #endif
 
        ~Context() {}
