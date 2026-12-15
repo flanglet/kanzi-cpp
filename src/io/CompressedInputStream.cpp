@@ -25,15 +25,6 @@ limitations under the License.
 using namespace kanzi;
 using namespace std;
 
-// Clear ownership before delete so a throwing destructor cannot leave a
-// dangling non-null pointer for later cleanup.
-#define DELETE_AND_NULL(TYPE, PTR) \
-    do { \
-        TYPE* knzTmpPtr = (PTR); \
-        (PTR) = nullptr; \
-        delete knzTmpPtr; \
-    } while (0)
-
 const int CompressedInputStream::BITSTREAM_TYPE = 0x4B414E5A; // "KANZ"
 const int CompressedInputStream::BITSTREAM_FORMAT_VERSION = 7;
 const int CompressedInputStream::DEFAULT_BUFFER_SIZE = 256 * 1024;
@@ -280,7 +271,6 @@ CompressedInputStream::~CompressedInputStream()
 void CompressedInputStream::submitBlock(int bufferId)
 {
     const int blkSize = max(_blockSize + EXTRA_BUFFER_SIZE, _blockSize + (_blockSize >> 4));
-    SliceArray<kanzi::byte>::ensureCapacity(*_buffers[bufferId], blkSize, _allocator);
 
     Context copyCtx(_ctx);
     copyCtx.putLong("tType", _transformType);
@@ -292,19 +282,16 @@ void CompressedInputStream::submitBlock(int bufferId)
     _buffers[bufferId]->_index = 0;
     _buffers[_jobs + bufferId]->_index = 0;
 
-    DecodingTask<DecodingTaskResult>* task = new DecodingTask<DecodingTaskResult>(
-        _buffers[bufferId],
-        _buffers[_jobs + bufferId],
-        blkSize,
-        _ibs, _hasher32, _hasher64,
 #ifdef CONCURRENCY_ENABLED
-        &_blockMutex, &_blockCondition,
-#endif
-        &_blockId,
-        _listeners, copyCtx);
-
-#ifdef CONCURRENCY_ENABLED
-    std::shared_ptr<DecodingTask<DecodingTaskResult>> safeTask(task);
+    std::shared_ptr<DecodingTask<DecodingTaskResult>> safeTask =
+        std::make_shared<DecodingTask<DecodingTaskResult>>(
+            _buffers[bufferId],
+            _buffers[_jobs + bufferId],
+            blkSize,
+            _ibs, _hasher32, _hasher64,
+            &_blockMutex, &_blockCondition,
+            &_blockId,
+            _listeners, std::move(copyCtx));
 
     auto taskRunner = [safeTask]() {
         return safeTask->run();
@@ -320,13 +307,19 @@ void CompressedInputStream::submitBlock(int bufferId)
     }
 #else
     // Synchronous execution
-    try {
-        _results[bufferId] = task->run();
-	delete task;
-    } catch (...) {
-	delete task;
-        throw;
-    }
+    DecodingTask<DecodingTaskResult> task(
+        _buffers[bufferId],
+        _buffers[_jobs + bufferId],
+        blkSize,
+        _ibs, _hasher32, _hasher64,
+        &_blockId,
+        _listeners,
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+        std::move(copyCtx));
+#else
+        copyCtx);
+#endif
+    _results[bufferId] = task.run();
 #endif
 
     _submitBlockId++;
@@ -790,9 +783,15 @@ DecodingTask<T>::DecodingTask(SliceArray<kanzi::byte>* iBuffer, SliceArray<kanzi
     std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
     atomic_int_t* processedBlockId, vector<Listener<Event>*>& listeners,
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    Context ctx)
+    : _listeners(listeners)
+    , _ctx(std::move(ctx))
+#else
     const Context& ctx)
     : _listeners(listeners)
     , _ctx(ctx)
+#endif
 {
     _blockLength = blockSize;
     _data = iBuffer;
@@ -1055,9 +1054,13 @@ T DecodingTask<T>::run()
             return T(*_data, blockId, 0, 0, 0, "Success");
         }
 
+        if (bufferBlock == false)
+            SliceArray<kanzi::byte>::ensureCapacity(*_data, int(_blockLength), _ctx.getAllocator());
+
         ifixedbuf buf(reinterpret_cast<char*>(&_data->_array[0]), streamsize(r));
         istream ios(&buf);
-        ibs = (streamPerTask == true) ? new DefaultInputBitStream(ios) : _ibs;
+        const uint ibsBufSize = min(uint(16384), max(uint(1024), (r + 7u) & ~7u));
+        ibs = (streamPerTask == true) ? new DefaultInputBitStream(ios, ibsBufSize) : _ibs;
 
         if (blockHeaderParsed == false) {
             string msg;
@@ -1069,7 +1072,7 @@ T DecodingTask<T>::run()
 
                 if (streamPerTask == true) {
                     try {
-                        DELETE_AND_NULL(InputBitStream, ibs);
+                        deleteAndNull(ibs);
                     }
                     catch (...) {
                     }
@@ -1106,7 +1109,7 @@ T DecodingTask<T>::run()
 
             if (streamPerTask == true) {
                 try {
-                    DELETE_AND_NULL(InputBitStream, ibs);
+                    deleteAndNull(ibs);
                 }
                 catch (...) {
                 }
@@ -1126,7 +1129,7 @@ T DecodingTask<T>::run()
 
                 if (streamPerTask == true) {
                     try {
-                        DELETE_AND_NULL(InputBitStream, ibs);
+                        deleteAndNull(ibs);
                     }
                     catch (...) {
                     }
@@ -1147,7 +1150,7 @@ T DecodingTask<T>::run()
 
             if (streamPerTask == true) {
                 try {
-                    DELETE_AND_NULL(InputBitStream, ibs);
+                    deleteAndNull(ibs);
                 }
                 catch (...) {
                 }
@@ -1202,7 +1205,7 @@ T DecodingTask<T>::run()
 
                     if (streamPerTask == true) {
                         try {
-                            DELETE_AND_NULL(InputBitStream, ibs);
+                            deleteAndNull(ibs);
                         }
                         catch (...) {
                         }
@@ -1217,7 +1220,7 @@ T DecodingTask<T>::run()
             }
 
             if (streamPerTask == true) {
-                DELETE_AND_NULL(InputBitStream, ibs);
+                deleteAndNull(ibs);
             }
         }
         else {
@@ -1234,14 +1237,14 @@ T DecodingTask<T>::run()
                 // Error => cancel concurrent decoding tasks
                 storeProcessedBlockId(CompressedInputStream::CANCEL_TASKS_ID);
                 try {
-                    DELETE_AND_NULL(EntropyDecoder, ed);
+                    deleteAndNull(ed);
                 }
                 catch (...) {
                 }
 
                 if (streamPerTask == true) {
                     try {
-                        DELETE_AND_NULL(InputBitStream, ibs);
+                        deleteAndNull(ibs);
                     }
                     catch (...) {
                     }
@@ -1252,10 +1255,10 @@ T DecodingTask<T>::run()
             }
 
             if (streamPerTask == true) {
-                DELETE_AND_NULL(InputBitStream, ibs);
+                deleteAndNull(ibs);
             }
 
-            DELETE_AND_NULL(EntropyDecoder, ed);
+            deleteAndNull(ed);
         }
 
         if (_listeners.size() > 0) {
@@ -1276,7 +1279,7 @@ T DecodingTask<T>::run()
 
         // Inverse transform
         bool res = transform->inverse(*_buffer, *_data, preTransformLength);
-        DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+        deleteAndNull(transform);
 
         if (res == false) {
             storeProcessedBlockId(CompressedInputStream::CANCEL_TASKS_ID);
@@ -1316,7 +1319,7 @@ T DecodingTask<T>::run()
 
         if (transform != nullptr) {
             try {
-                DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+                deleteAndNull(transform);
             }
             catch (...) {
             }
@@ -1324,7 +1327,7 @@ T DecodingTask<T>::run()
 
         if (ed != nullptr) {
             try {
-                DELETE_AND_NULL(EntropyDecoder, ed);
+                deleteAndNull(ed);
             }
             catch (...) {
             }
@@ -1332,7 +1335,7 @@ T DecodingTask<T>::run()
 
         if ((streamPerTask == true) && (ibs != nullptr)) {
             try {
-                DELETE_AND_NULL(InputBitStream, ibs);
+                deleteAndNull(ibs);
             }
             catch (...) {
             }
@@ -1346,7 +1349,7 @@ T DecodingTask<T>::run()
 
         if (transform != nullptr) {
             try {
-                DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+                deleteAndNull(transform);
             }
             catch (...) {
             }
@@ -1354,7 +1357,7 @@ T DecodingTask<T>::run()
 
         if (ed != nullptr) {
             try {
-                DELETE_AND_NULL(EntropyDecoder, ed);
+                deleteAndNull(ed);
             }
             catch (...) {
             }
@@ -1362,7 +1365,7 @@ T DecodingTask<T>::run()
 
         if ((streamPerTask == true) && (ibs != nullptr)) {
             try {
-                DELETE_AND_NULL(InputBitStream, ibs);
+                deleteAndNull(ibs);
             }
             catch (...) {
             }
@@ -1372,5 +1375,3 @@ T DecodingTask<T>::run()
             "Unknown block processing error");
     }
 }
-
-#undef DELETE_AND_NULL

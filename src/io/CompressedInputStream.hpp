@@ -188,7 +188,11 @@ namespace kanzi
            std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
            atomic_int_t* processedBlockId, std::vector<Listener<Event>*>& listeners,
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+           Context ctx);
+#else
            const Context& ctx);
+#endif
 
        ~DecodingTask(){}
 

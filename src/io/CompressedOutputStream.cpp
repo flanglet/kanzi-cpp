@@ -28,15 +28,6 @@ limitations under the License.
 using namespace kanzi;
 using namespace std;
 
-// Clear ownership before delete so a throwing destructor cannot leave a
-// dangling non-null pointer for later cleanup.
-#define DELETE_AND_NULL(TYPE, PTR) \
-    do { \
-        TYPE* knzTmpPtr = (PTR); \
-        (PTR) = nullptr; \
-        delete knzTmpPtr; \
-    } while (0)
-
 const int CompressedOutputStream::BITSTREAM_TYPE = 0x4B414E5A; // "KANZ"
 const int CompressedOutputStream::BITSTREAM_FORMAT_VERSION = 7;
 const int CompressedOutputStream::DEFAULT_BUFFER_SIZE = 256 * 1024;
@@ -233,7 +224,9 @@ void CompressedOutputStream::initResources(OutputStream& os, int checksum)
             _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
 
         // Allocate first buffer and add padding for incompressible blocks.
-        const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
+        // If input size is known and smaller than _blockSize, avoid over-allocating.
+        const int initSize = ((_inputSize > 0) && (_inputSize < int64(_blockSize))) ? int(_inputSize) : _blockSize;
+        const int bufSize = max(initSize + (initSize >> 3), DEFAULT_BUFFER_SIZE);
         SliceArray<kanzi::byte>::ensureCapacity(*_buffers[0], bufSize, _allocator);
 
         _obs = new DefaultOutputBitStream(os, DEFAULT_BUFFER_SIZE);
@@ -370,6 +363,11 @@ ostream& CompressedOutputStream::write(const char* data, streamsize length)
         const streamsize lenChunk = min(remaining, streamsize(_bufferThreshold - _buffers[_bufferId]->_index));
 
         if (lenChunk > 0) {
+            if (_buffers[_bufferId]->_index + int(lenChunk) > _buffers[_bufferId]->_length) {
+                const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
+                SliceArray<kanzi::byte>::growBuffer(*_buffers[_bufferId], bufSize, _allocator);
+            }
+
             memcpy(&_buffers[_bufferId]->_array[_buffers[_bufferId]->_index], &data[off], size_t(lenChunk));
             _buffers[_bufferId]->_index += int(lenChunk);
             off += lenChunk;
@@ -497,10 +495,9 @@ void CompressedOutputStream::processBuffer()
     }
 #endif
 
-    const int bSize = _blockSize + (_blockSize >> 6);
-    const int bufSize = max(bSize, 65536);
+    const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
 
-    if (_buffers[_bufferId]->_length == 0)
+    if (_buffers[_bufferId]->_length < bufSize)
         SliceArray<kanzi::byte>::ensureCapacity(*_buffers[_bufferId], bufSize, _allocator);
 
     _buffers[_bufferId]->_index = 0;
@@ -552,17 +549,14 @@ void CompressedOutputStream::submitBlock()
 
     // Create the task
     // Note: Input is _buffers[_bufferId], Output is _buffers[_jobs + _bufferId]
-    EncodingTask<EncodingTaskResult>* task = new EncodingTask<EncodingTaskResult>(
-        _buffers[_bufferId],
-        _buffers[_jobs + _bufferId],
-        _obs, _hasher32, _hasher64,
 #ifdef CONCURRENCY_ENABLED
-        &_blockMutex, &_blockCondition,
-#endif
-        &_blockId, _listeners, copyCtx);
-
-#ifdef CONCURRENCY_ENABLED
-    std::shared_ptr<EncodingTask<EncodingTaskResult>> safeTask(task);
+    std::shared_ptr<EncodingTask<EncodingTaskResult>> safeTask =
+        std::make_shared<EncodingTask<EncodingTaskResult>>(
+            _buffers[_bufferId],
+            _buffers[_jobs + _bufferId],
+            _obs, _hasher32, _hasher64,
+            &_blockMutex, &_blockCondition,
+            &_blockId, _listeners, std::move(copyCtx));
 
     auto taskWrapper = [safeTask]() {
         return safeTask->run();
@@ -577,17 +571,20 @@ void CompressedOutputStream::submitBlock()
     }
 #else
     // Synchronous fallback
-    try {
-        EncodingTaskResult res = task->run();
+    EncodingTask<EncodingTaskResult> task(
+        _buffers[_bufferId],
+        _buffers[_jobs + _bufferId],
+        _obs, _hasher32, _hasher64,
+        &_blockId, _listeners,
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+        std::move(copyCtx));
+#else
+        copyCtx);
+#endif
+    EncodingTaskResult res = task.run();
 
-        if (res._error != 0)
-           throw IOException(res._msg, res._error);
-    } catch (...) {
-        delete task;
-        throw;
-    }
-
-    delete task;
+    if (res._error != 0)
+        throw IOException(res._msg, res._error);
 #endif
 }
 
@@ -596,6 +593,11 @@ ostream& CompressedOutputStream::put(char c)
     try {
         if (_buffers[_bufferId]->_index >= _bufferThreshold)
             processBuffer();
+
+        if (_buffers[_bufferId]->_index >= _buffers[_bufferId]->_length) {
+            const int bufSize = max(_blockSize + (_blockSize >> 3), DEFAULT_BUFFER_SIZE);
+            SliceArray<kanzi::byte>::growBuffer(*_buffers[_bufferId], bufSize, _allocator);
+        }
 
         _buffers[_bufferId]->_array[_buffers[_bufferId]->_index++] = kanzi::byte(c);
         return *this;
@@ -629,10 +631,17 @@ EncodingTask<T>::EncodingTask(SliceArray<kanzi::byte>* iBuffer, SliceArray<kanzi
     std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
     atomic_int_t* processedBlockId, vector<Listener<Event>*>& listeners,
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    Context ctx)
+    : _obs(obs)
+    , _listeners(listeners)
+    , _ctx(std::move(ctx))
+#else
     const Context& ctx)
     : _obs(obs)
     , _listeners(listeners)
     , _ctx(ctx)
+#endif
 {
     _data = iBuffer;
     _buffer = oBuffer;
@@ -776,7 +785,7 @@ T EncodingTask<T>::run()
         transform->forward(*_data, *_buffer, blockLength);
         const int nbTransforms = transform->getNbTransforms();
         const kanzi::byte skipFlags = transform->getSkipFlags();
-        DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+        deleteAndNull(transform);
         postTransformLength = _buffer->_index;
 
         if (postTransformLength < 0) {
@@ -827,7 +836,8 @@ T EncodingTask<T>::run()
         _data->_index = 0;
         growable_ofixedbuf buf(_data, _ctx.getAllocator());
         ostream os(&buf);
-        DefaultOutputBitStream obs(os);
+        const uint obsBufSize = min(uint(16384), max(uint(1024), (uint(postTransformLength) + 64u + 7u) & ~7u));
+        DefaultOutputBitStream obs(os, obsBufSize);
 
         // Write block 'header' (mode + compressed length)
         kanzi::byte headerSkipFlags = skipFlags;
@@ -909,7 +919,7 @@ T EncodingTask<T>::run()
             // Entropy encode block
             if (ee->encode(_buffer->_array, 0, postTransformLength) != postTransformLength) {
                 try {
-                    DELETE_AND_NULL(EntropyEncoder, ee);
+                    deleteAndNull(ee);
                 }
                 catch (...) {
                 }
@@ -920,7 +930,7 @@ T EncodingTask<T>::run()
 
             // Dispose before processing statistics (may write to the bitstream)
             ee->dispose();
-            DELETE_AND_NULL(EntropyEncoder, ee);
+            deleteAndNull(ee);
             obs.close();
             written = obs.written();
         }
@@ -937,7 +947,7 @@ T EncodingTask<T>::run()
                 _data->_index = 0;
                 growable_ofixedbuf copyBuf(_data, _ctx.getAllocator());
                 ostream copyOs(&copyBuf);
-                DefaultOutputBitStream copyObs(copyOs);
+                DefaultOutputBitStream copyObs(copyOs, obsBufSize);
                 kanzi::byte copyMode = kanzi::byte(mode | CompressedOutputStream::COPY_BLOCK_MASK |
                     CompressedOutputStream::TRANSFORMS_MASK);
 
@@ -1059,7 +1069,7 @@ T EncodingTask<T>::run()
         // itself report a stream error while unwinding.
         if (transform != nullptr) {
             try {
-                DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+                deleteAndNull(transform);
             }
             catch (...) {
             }
@@ -1067,7 +1077,7 @@ T EncodingTask<T>::run()
 
         if (ee != nullptr) {
             try {
-                DELETE_AND_NULL(EntropyEncoder, ee);
+                deleteAndNull(ee);
             }
             catch (...) {
             }
@@ -1082,7 +1092,7 @@ T EncodingTask<T>::run()
 
         if (transform != nullptr) {
             try {
-                DELETE_AND_NULL(TransformSequence<kanzi::byte>, transform);
+                deleteAndNull(transform);
             }
             catch (...) {
             }
@@ -1090,7 +1100,7 @@ T EncodingTask<T>::run()
 
         if (ee != nullptr) {
             try {
-                DELETE_AND_NULL(EntropyEncoder, ee);
+                deleteAndNull(ee);
             }
             catch (...) {
             }
@@ -1099,5 +1109,3 @@ T EncodingTask<T>::run()
         return T(blockId, Error::ERR_PROCESS_BLOCK, "Unknown block processing error");
     }
 }
-
-#undef DELETE_AND_NULL
