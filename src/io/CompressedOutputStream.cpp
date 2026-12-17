@@ -29,7 +29,7 @@ using namespace kanzi;
 using namespace std;
 
 const int CompressedOutputStream::BITSTREAM_TYPE = 0x4B414E5A; // "KANZ"
-const int CompressedOutputStream::BITSTREAM_FORMAT_VERSION = 7;
+const int CompressedOutputStream::BITSTREAM_FORMAT_VERSION = 8;
 const int CompressedOutputStream::DEFAULT_BUFFER_SIZE = 256 * 1024;
 const kanzi::byte CompressedOutputStream::COPY_BLOCK_MASK = kanzi::byte(0x80);
 const kanzi::byte CompressedOutputStream::TRANSFORMS_MASK = kanzi::byte(0x10);
@@ -230,6 +230,22 @@ void CompressedOutputStream::initResources(OutputStream& os, int checksum)
         SliceArray<kanzi::byte>::ensureCapacity(*_buffers[0], bufSize, _allocator);
 
         _obs = new DefaultOutputBitStream(os, DEFAULT_BUFFER_SIZE);
+
+        _skipBlocks = _ctx.getInt("skipBlocks", 0);
+        _verbosity = _ctx.getInt("verbosity", 0);
+        _dataType = _ctx.getInt("dataType", Global::UNDEFINED);
+        _taskCtxs.clear();
+        _taskCtxs.reserve(_jobs);
+
+        for (int i = 0; i < _jobs; i++) {
+            Context c(_ctx);
+            c.putInt("jobs", _jobsPerTask[i]);
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+            _taskCtxs.push_back(std::move(c));
+#else
+            _taskCtxs.push_back(c);
+#endif
+        }
     }
     catch (...) {
         releaseResources();
@@ -537,12 +553,14 @@ void CompressedOutputStream::submitBlock()
     // Increment input block counter (1-based for the Task logic)
     _inputBlockId++;
 
-    Context copyCtx(_ctx);
-    copyCtx.putLong("tType", _transformType);
-    copyCtx.putInt("eType", _entropyType);
-    copyCtx.putInt("blockId", _inputBlockId);
-    copyCtx.putInt("size", dataLength);
-    copyCtx.putInt("jobs", _jobsPerTask[_bufferId]);
+    EncodingTaskParams params;
+    params._blockId = _inputBlockId;
+    params._blockLength = dataLength;
+    params._tType = _transformType;
+    params._eType = _entropyType;
+    params._skipBlocks = _skipBlocks;
+    params._verbosity = _verbosity;
+    params._dataType = _dataType;
 
     // Prepare the buffer for processing
     _buffers[_bufferId]->_index = 0;
@@ -556,7 +574,7 @@ void CompressedOutputStream::submitBlock()
             _buffers[_jobs + _bufferId],
             _obs, _hasher32, _hasher64,
             &_blockMutex, &_blockCondition,
-            &_blockId, _listeners, std::move(copyCtx));
+            &_blockId, _listeners, &_taskCtxs[_bufferId], params);
 
     auto taskWrapper = [safeTask]() {
         return safeTask->run();
@@ -575,12 +593,7 @@ void CompressedOutputStream::submitBlock()
         _buffers[_bufferId],
         _buffers[_jobs + _bufferId],
         _obs, _hasher32, _hasher64,
-        &_blockId, _listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-        std::move(copyCtx));
-#else
-        copyCtx);
-#endif
+        &_blockId, _listeners, &_taskCtxs[_bufferId], params);
     EncodingTaskResult res = task.run();
 
     if (res._error != 0)
@@ -631,17 +644,11 @@ EncodingTask<T>::EncodingTask(SliceArray<kanzi::byte>* iBuffer, SliceArray<kanzi
     std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
     atomic_int_t* processedBlockId, vector<Listener<Event>*>& listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-    Context ctx)
+    Context* pCtx, const EncodingTaskParams& params)
     : _obs(obs)
     , _listeners(listeners)
-    , _ctx(std::move(ctx))
-#else
-    const Context& ctx)
-    : _obs(obs)
-    , _listeners(listeners)
-    , _ctx(ctx)
-#endif
+    , _pCtx(pCtx)
+    , _params(params)
 {
     _data = iBuffer;
     _buffer = oBuffer;
@@ -698,8 +705,8 @@ void EncodingTask<T>::fetchAddProcessedBlockId()
 template <class T>
 T EncodingTask<T>::run()
 {
-    const int blockId = _ctx.getInt("blockId");
-    const int blockLength = _ctx.getInt("size");
+    const int blockId = _params._blockId;
+    const int blockLength = _params._blockLength;
     TransformSequence<kanzi::byte>* transform = nullptr;
     EntropyEncoder* ee = nullptr;
 
@@ -713,8 +720,8 @@ T EncodingTask<T>::run()
         kanzi::byte mode = kanzi::byte(0);
         int postTransformLength = blockLength;
         uint64 checksum = 0;
-        uint64 tType = _ctx.getLong("tType");
-        short eType = short(_ctx.getInt("eType"));
+        uint64 tType = _params._tType;
+        short eType = _params._eType;
         Event::HashType hashType = Event::NO_HASH;
         WallTimer timer;
 
@@ -741,9 +748,7 @@ T EncodingTask<T>::run()
             mode |= CompressedOutputStream::COPY_BLOCK_MASK;
         }
         else {
-            int checkSkip = _ctx.getInt("skipBlocks", 0);
-
-            if (checkSkip != 0) {
+            if (_params._skipBlocks != 0) {
                 bool skip = Magic::isCompressed(Magic::getType(&_data->_array[_data->_index]));
 
                 if (skip == false) {
@@ -751,7 +756,7 @@ T EncodingTask<T>::run()
                     Global::computeHistogram(&_data->_array[_data->_index], blockLength, histo);
                     const int entropy = Global::computeOrder0Entropy1024(blockLength, histo);
                     skip = entropy >= EntropyUtils::INCOMPRESSIBLE_THRESHOLD;
-                    //_ctx.putString("histo0", toString(histo, 256));
+                    //_pCtx->putString("histo0", toString(histo, 256));
                 }
 
                 if (skip == true) {
@@ -762,22 +767,23 @@ T EncodingTask<T>::run()
             }
         }
 
-        _ctx.putInt("size", blockLength);
-        transform = TransformFactory<kanzi::byte>::newTransform(_ctx, tType);
+        _pCtx->putInt("size", blockLength);
+        _pCtx->putInt("dataType", _params._dataType);
+        transform = TransformFactory<kanzi::byte>::newTransform(*_pCtx, tType);
         const int requiredSize = transform->getMaxEncodedLength(blockLength);
 
         if (blockLength >= 4) {
            uint magic = Magic::getType(&_data->_array[_data->_index]);
 
            if (Magic::isCompressed(magic) == true)
-               _ctx.putInt("dataType", Global::BIN);
+               _pCtx->putInt("dataType", Global::BIN);
            else if (Magic::isMultimedia(magic) == true)
-               _ctx.putInt("dataType", Global::MULTIMEDIA);
+               _pCtx->putInt("dataType", Global::MULTIMEDIA);
            else if (Magic::isExecutable(magic) == true)
-               _ctx.putInt("dataType", Global::EXE);
+               _pCtx->putInt("dataType", Global::EXE);
         }
 
-        SliceArray<kanzi::byte>::ensureCapacity(*_buffer, requiredSize, _ctx.getAllocator());
+        SliceArray<kanzi::byte>::ensureCapacity(*_buffer, requiredSize, _pCtx->getAllocator());
 
         // Forward transform (ignore error, encode skipFlags)
         // _data->_length is at least blockLength
@@ -793,7 +799,7 @@ T EncodingTask<T>::run()
             return T(blockId, Error::ERR_WRITE_FILE, "Invalid transform size");
         }
 
-        _ctx.putInt("size", postTransformLength);
+        _pCtx->putInt("size", postTransformLength);
         const int dataSize = (postTransformLength < 256) ? 1 : (Global::_log2(uint32(postTransformLength)) >> 3) + 1;
 
         if (dataSize > 4) {
@@ -830,11 +836,11 @@ T EncodingTask<T>::run()
         if (_data->_length < bufSize) {
             // Rare case where the transform expanded the input or
             // entropy coder may expand size.
-            SliceArray<kanzi::byte>::ensureCapacity(*_data, bufSize, _ctx.getAllocator());
+            SliceArray<kanzi::byte>::ensureCapacity(*_data, bufSize, _pCtx->getAllocator());
         }
 
         _data->_index = 0;
-        growable_ofixedbuf buf(_data, _ctx.getAllocator());
+        growable_ofixedbuf buf(_data, _pCtx->getAllocator());
         ostream os(&buf);
         const uint obsBufSize = min(uint(16384), max(uint(1024), (uint(postTransformLength) + 64u + 7u) & ~7u));
         DefaultOutputBitStream obs(os, obsBufSize);
@@ -914,7 +920,7 @@ T EncodingTask<T>::run()
         else {
             // Each block is encoded separately
             // Rebuild the entropy encoder to reset block statistics
-            ee = EntropyEncoderFactory::newEncoder(obs, _ctx, eType);
+            ee = EntropyEncoderFactory::newEncoder(obs, *_pCtx, eType);
 
             // Entropy encode block
             if (ee->encode(_buffer->_array, 0, postTransformLength) != postTransformLength) {
@@ -945,7 +951,7 @@ T EncodingTask<T>::run()
             // bypassing the entropy coder for pathological cases.
             if (rawPayloadBytes < entropyPayloadBytes) {
                 _data->_index = 0;
-                growable_ofixedbuf copyBuf(_data, _ctx.getAllocator());
+                growable_ofixedbuf copyBuf(_data, _pCtx->getAllocator());
                 ostream copyOs(&copyBuf);
                 DefaultOutputBitStream copyObs(copyOs, obsBufSize);
                 kanzi::byte copyMode = kanzi::byte(mode | CompressedOutputStream::COPY_BLOCK_MASK |
@@ -1024,7 +1030,7 @@ T EncodingTask<T>::run()
 
         // Emit block size in bits (max size pre-entropy is 1 GB = 1 << 30 bytes)
 #if !defined(_MSC_VER) || _MSC_VER > 1500
-        const int64 blockOffset = _obs->tell();
+        const int64 blockOffset = ((_listeners.size() > 0) && (_params._verbosity > 4)) ? _obs->tell() : 0;
 #endif
         _obs->writeBits(lw - 3, 5); // write length-3 (5 bits max)
         _obs->writeBits(written, lw);
@@ -1050,7 +1056,7 @@ T EncodingTask<T>::run()
             CompressedOutputStream::notifyListeners(_listeners, evt1);
 
 #if !defined(_MSC_VER) || _MSC_VER > 1500
-            if (_ctx.getInt("verbosity", 0) > 4) {
+            if (_params._verbosity > 4) {
                 Event evt2(Event::BLOCK_INFO, blockId,
                    int64((written + 7) >> 3), timer.getCurrentTime(), checksum, hashType, blockOffset, uint8(skipFlags));
                 CompressedOutputStream::notifyListeners(_listeners, evt2);

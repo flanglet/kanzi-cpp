@@ -139,6 +139,17 @@ namespace kanzi
        ~DecodingTaskResult() {}
    };
 
+   struct DecodingTaskParams {
+       int _blockId;
+       int _bsVersion;
+       uint64 _tType;
+       short _eType;
+       int _from;
+       int _to;
+       int _verbosity;
+       bool _streamPerTask;
+   };
+
    // A task used to decode a block
    // Several tasks (transform+entropy) may run in parallel
    template <class T>
@@ -174,7 +185,8 @@ namespace kanzi
 #endif
        atomic_int_t* _processedBlockId;
        std::vector<Listener<Event>*> _listeners;
-       Context _ctx;
+       Context* _pCtx;
+       DecodingTaskParams _params;
 
        void storeProcessedBlockId(int value);
 
@@ -188,11 +200,7 @@ namespace kanzi
            std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
            atomic_int_t* processedBlockId, std::vector<Listener<Event>*>& listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-           Context ctx);
-#else
-           const Context& ctx);
-#endif
+           Context* pCtx, const DecodingTaskParams& params);
 
        ~DecodingTask(){}
 
@@ -262,6 +270,7 @@ namespace kanzi
 
    private:
        void initResources(InputStream& is, int checksum);
+       void initTaskContexts();
        void releaseResources();
 
        static const int BITSTREAM_TYPE;
@@ -308,9 +317,14 @@ namespace kanzi
        int _consumeBlockId;       // Next block to be consumed by read()
        std::vector<Listener<Event>*> _listeners;
        std::streamsize _gcount;
+       std::vector<Context> _taskCtxs;
        Context _ctx;
        Context* _parentCtx; // not owner
        ScratchAllocator* _allocator;
+       int _bsVersion;
+       int _from;
+       int _to;
+       int _verbosity;
        bool _headless;
        std::vector<int> _jobsPerTask;
 
@@ -416,7 +430,7 @@ namespace kanzi
 
       // If stream was already initialized, bootstrap decoding tasks from new pos now.
       // If not initialized, read()/get() will initialize and submit as usual.
-      if (LOAD_ATOMIC(_initialized) == 1) {
+      if ((LOAD_ATOMIC(_initialized) == 1) && (int(_taskCtxs.size()) == _jobs)) {
          for (int i = 0; i < _jobs; i++)
             submitBlock(i);
       }

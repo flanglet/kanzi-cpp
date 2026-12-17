@@ -26,7 +26,7 @@ using namespace kanzi;
 using namespace std;
 
 const int CompressedInputStream::BITSTREAM_TYPE = 0x4B414E5A; // "KANZ"
-const int CompressedInputStream::BITSTREAM_FORMAT_VERSION = 7;
+const int CompressedInputStream::BITSTREAM_FORMAT_VERSION = 8;
 const int CompressedInputStream::DEFAULT_BUFFER_SIZE = 256 * 1024;
 const int CompressedInputStream::EXTRA_BUFFER_SIZE = 512;
 const kanzi::byte CompressedInputStream::COPY_BLOCK_MASK = kanzi::byte(0x80);
@@ -81,7 +81,7 @@ CompressedInputStream::CompressedInputStream(InputStream& is,
     _gcount = 0;
     _allocator = nullptr;
     _jobs = tasks;
-    _outputSize = originalSize;
+    _outputSize = headerless ? int64(originalSize) : 0;
     _nbInputBlocks = 0;
     _headless = headerless;
     _consumeBlockId = 0;
@@ -231,10 +231,33 @@ void CompressedInputStream::initResources(InputStream& is, int checksum)
             _buffers[i] = new SliceArray<kanzi::byte>(nullptr, 0, 0);
 
         _ibs = new DefaultInputBitStream(is, DEFAULT_BUFFER_SIZE);
+
+        if (_headless == true)
+            initTaskContexts();
     }
     catch (...) {
         releaseResources();
         throw;
+    }
+}
+
+void CompressedInputStream::initTaskContexts()
+{
+    _bsVersion = _ctx.getInt("bsVersion", BITSTREAM_FORMAT_VERSION);
+    _from = _ctx.getInt("from", 1);
+    _to = _ctx.getInt("to", MAX_BLOCK_ID);
+    _verbosity = _ctx.getInt("verbosity", 0);
+    _taskCtxs.clear();
+    _taskCtxs.reserve(_jobs);
+
+    for (int i = 0; i < _jobs; i++) {
+        Context c(_ctx);
+        c.putInt("jobs", _jobsPerTask[i]);
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+        _taskCtxs.push_back(std::move(c));
+#else
+        _taskCtxs.push_back(c);
+#endif
     }
 }
 
@@ -270,14 +293,20 @@ CompressedInputStream::~CompressedInputStream()
 
 void CompressedInputStream::submitBlock(int bufferId)
 {
-    const int blkSize = max(_blockSize + EXTRA_BUFFER_SIZE, _blockSize + (_blockSize >> 4));
+    // Cap per-block decode buffer sizing to _outputSize when known and smaller than
+    // _blockSize to avoid over-allocating on small streams.
+    const int effBlockSize = ((_outputSize > 0) && (_outputSize < int64(_blockSize))) ? int(_outputSize) : _blockSize;
+    const int blkSize = max(effBlockSize + EXTRA_BUFFER_SIZE, effBlockSize + (effBlockSize >> 4));
 
-    Context copyCtx(_ctx);
-    copyCtx.putLong("tType", _transformType);
-    copyCtx.putInt("eType", _entropyType);
-    copyCtx.putInt("blockId", _submitBlockId + 1);
-    copyCtx.putInt("jobs", _jobsPerTask[bufferId]);
-    copyCtx.putInt("tasks", _jobs);
+    DecodingTaskParams params;
+    params._blockId = _submitBlockId + 1;
+    params._bsVersion = _bsVersion;
+    params._tType = _transformType;
+    params._eType = _entropyType;
+    params._from = _from;
+    params._to = _to;
+    params._verbosity = _verbosity;
+    params._streamPerTask = (_jobs > 1);
 
     _buffers[bufferId]->_index = 0;
     _buffers[_jobs + bufferId]->_index = 0;
@@ -291,7 +320,7 @@ void CompressedInputStream::submitBlock(int bufferId)
             _ibs, _hasher32, _hasher64,
             &_blockMutex, &_blockCondition,
             &_blockId,
-            _listeners, std::move(copyCtx));
+            _listeners, &_taskCtxs[bufferId], params);
 
     auto taskRunner = [safeTask]() {
         return safeTask->run();
@@ -313,12 +342,7 @@ void CompressedInputStream::submitBlock(int bufferId)
         blkSize,
         _ibs, _hasher32, _hasher64,
         &_blockId,
-        _listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-        std::move(copyCtx));
-#else
-        copyCtx);
-#endif
+        _listeners, &_taskCtxs[bufferId], params);
     _results[bufferId] = task.run();
 #endif
 
@@ -332,7 +356,7 @@ bool CompressedInputStream::isFullBlockExpected(const DecodingTaskResult& res) c
         return false;
 
     // 'to' is exclusive: blocks at or beyond it are intentionally not decoded.
-    if (res._blockId >= _ctx.getInt("to", MAX_BLOCK_ID))
+    if (res._blockId >= _to)
         return false;
 
     // Full-sized blocks precede any partial final block.
@@ -545,11 +569,18 @@ istream& CompressedInputStream::read(char* data, streamsize length)
 
 void CompressedInputStream::readHeader()
 {
-    if (EXCHANGE_ATOMIC(_initialized, 1) == 1)
+    if (LOAD_ATOMIC(_initialized) == 1)
         return;
 
-    if (_headless == true)
+    if (_headless == true) {
+        STORE_ATOMIC(_initialized, 1);
         return;
+    }
+
+    deleteAndNull(_hasher32);
+    deleteAndNull(_hasher64);
+    _outputSize = 0;
+    _nbInputBlocks = 0;
 
     // Read stream type
     const int type = int(_ibs->readBits(32));
@@ -683,6 +714,9 @@ void CompressedInputStream::readHeader()
     if (cksum1 != (cksum2 & ((1 << crcSize) - 1)))
         throw IOException("Invalid bitstream, header checksum mismatch", Error::ERR_CRC_CHECK);
 
+    initTaskContexts();
+    STORE_ATOMIC(_initialized, 1);
+
     if (_listeners.size() > 0) {
         Event::HeaderInfo info;
         info.inputName = _ctx.getString("inputName", "");
@@ -783,15 +817,10 @@ DecodingTask<T>::DecodingTask(SliceArray<kanzi::byte>* iBuffer, SliceArray<kanzi
     std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
     atomic_int_t* processedBlockId, vector<Listener<Event>*>& listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-    Context ctx)
+    Context* pCtx, const DecodingTaskParams& params)
     : _listeners(listeners)
-    , _ctx(std::move(ctx))
-#else
-    const Context& ctx)
-    : _listeners(listeners)
-    , _ctx(ctx)
-#endif
+    , _pCtx(pCtx)
+    , _params(params)
 {
     _blockLength = blockSize;
     _data = iBuffer;
@@ -922,11 +951,11 @@ int DecodingTask<T>::readBlockHeader(InputBitStream* ibs, int bsVersion,
 template <class T>
 T DecodingTask<T>::run()
 {
-    int blockId = _ctx.getInt("blockId");
-    bool streamPerTask = _ctx.getInt("tasks") > 1;
-    const int bsVersion = _ctx.getInt("bsVersion", CompressedInputStream::BITSTREAM_FORMAT_VERSION);
-    uint64 tType = _ctx.getLong("tType");
-    short eType = short(_ctx.getInt("eType"));
+    int blockId = _params._blockId;
+    bool streamPerTask = _params._streamPerTask;
+    const int bsVersion = _params._bsVersion;
+    uint64 tType = _params._tType;
+    short eType = _params._eType;
 
 #ifdef CONCURRENCY_ENABLED
     int taskId = LOAD_ATOMIC(*_processedBlockId);
@@ -953,7 +982,7 @@ T DecodingTask<T>::run()
     try {
         // Read shared bitstream sequentially (each task is gated by _processedBlockId)
 #if !defined(_MSC_VER) || _MSC_VER > 1500
-        const uint64 blockOffset = _ibs->tell();
+        const uint64 blockOffset = ((_listeners.size() > 0) && (_params._verbosity > 4)) ? uint64(_ibs->tell()) : 0;
 #endif
         const uint lr = 3 + uint(_ibs->readBits(5));
         uint64 read = _ibs->readBits(lr);
@@ -966,8 +995,8 @@ T DecodingTask<T>::run()
         const uint64 blockStartBit = _ibs->read();
         const uint64 encodedBlockBytes = (read + 7) >> 3;
         const uint64 encodedBlockLength = read;
-        const int from = _ctx.getInt("from", 1);
-        const int to = _ctx.getInt("to", CompressedInputStream::MAX_BLOCK_ID);
+        const int from = _params._from;
+        const int to = _params._to;
         const bool bufferBlock = (streamPerTask == true) || (blockId < from);
         const uint maxTransformedCopySize = uint(max(_blockLength + _blockLength / 2, 2048u));
         // Keep the normal bitstream cap for entropy-coded blocks, while
@@ -1029,7 +1058,7 @@ T DecodingTask<T>::run()
         // - there is one that one task (each with their own local bitstream)
         // - the block is going to be skipped (bits must be consumed)
         if (bufferBlock == true) {
-            SliceArray<kanzi::byte>::ensureCapacity(*_data, int(max(_blockLength, r)), _ctx.getAllocator());
+            SliceArray<kanzi::byte>::ensureCapacity(*_data, int(max(_blockLength, r)), _pCtx->getAllocator());
 
             for (uint i = 0; i < blockHeader._size; i++)
                 _data->_array[i] = blockHeader._bytes[i];
@@ -1055,7 +1084,7 @@ T DecodingTask<T>::run()
         }
 
         if (bufferBlock == false)
-            SliceArray<kanzi::byte>::ensureCapacity(*_data, int(_blockLength), _ctx.getAllocator());
+            SliceArray<kanzi::byte>::ensureCapacity(*_data, int(_blockLength), _pCtx->getAllocator());
 
         ifixedbuf buf(reinterpret_cast<char*>(&_data->_array[0]), streamsize(r));
         istream ios(&buf);
@@ -1175,7 +1204,7 @@ T DecodingTask<T>::run()
 
         if (_listeners.size() > 0) {
 #if !defined(_MSC_VER) || _MSC_VER > 1500
-            if (_ctx.getInt("verbosity", 0) > 4) {
+            if (_params._verbosity > 4) {
                 Event evt1(Event::BLOCK_INFO, blockId, int64(r), timer.getCurrentTime(), checksum1,
                            hashType, blockOffset, uint8(skipFlags));
                 CompressedInputStream::notifyListeners(_listeners, evt1);
@@ -1188,10 +1217,10 @@ T DecodingTask<T>::run()
         }
 
         const int bufferSize = max(int(_blockLength), preTransformLength + CompressedInputStream::EXTRA_BUFFER_SIZE);
-        SliceArray<kanzi::byte>::ensureCapacity(*_buffer, bufferSize, _ctx.getAllocator());
+        SliceArray<kanzi::byte>::ensureCapacity(*_buffer, bufferSize, _pCtx->getAllocator());
 
         const int savedIdx = _data->_index;
-        _ctx.putInt("size", preTransformLength);
+        _pCtx->putInt("size", preTransformLength);
 
         if (transformedCopy == true) {
             // The encoder kept the transformed bytes verbatim because entropy
@@ -1226,7 +1255,7 @@ T DecodingTask<T>::run()
         else {
             // Each block is decoded separately
             // Rebuild the entropy decoder to reset block statistics
-            ed = EntropyDecoderFactory::newDecoder(*ibs, _ctx, eType);
+            ed = EntropyDecoderFactory::newDecoder(*ibs, *_pCtx, eType);
 
             // Block entropy decode
             const int decodedLength = ed->decode(_buffer->_array, 0, preTransformLength);
@@ -1273,7 +1302,7 @@ T DecodingTask<T>::run()
             CompressedInputStream::notifyListeners(_listeners, evt2);
         }
 
-        transform = TransformFactory<kanzi::byte>::newTransform(_ctx, tType);
+        transform = TransformFactory<kanzi::byte>::newTransform(*_pCtx, tType);
         transform->setSkipFlags(skipFlags);
         _buffer->_index = 0;
 

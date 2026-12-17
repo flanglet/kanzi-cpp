@@ -97,6 +97,16 @@ namespace kanzi {
        ~EncodingTaskResult() {}
    };
 
+   struct EncodingTaskParams {
+       int _blockId;
+       int _blockLength;
+       uint64 _tType;
+       short _eType;
+       int _skipBlocks;
+       int _verbosity;
+       int _dataType;
+   };
+
    // A task used to encode a block
    // Several tasks (transform+entropy) may run in parallel
    template <class T>
@@ -113,7 +123,8 @@ namespace kanzi {
 #endif
        atomic_int_t* _processedBlockId;
        std::vector<Listener<Event>*> _listeners;
-       Context _ctx;
+       Context* _pCtx;
+       EncodingTaskParams _params;
 
        void storeProcessedBlockId(int value);
 
@@ -126,11 +137,7 @@ namespace kanzi {
            std::mutex* blockMutex, std::condition_variable* blockCondition,
 #endif
            atomic_int_t* processedBlockId, std::vector<Listener<Event>*>& listeners,
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-           Context ctx);
-#else
-           const Context& ctx);
-#endif
+           Context* pCtx, const EncodingTaskParams& params);
 
        ~EncodingTask(){}
 
@@ -220,8 +227,12 @@ namespace kanzi {
        atomic_int_t _inputBlockId; // Counter for input blocks
        std::vector<Listener<Event>*> _listeners;
        std::vector<int> _jobsPerTask;
+       std::vector<Context> _taskCtxs;
        Context _ctx;
        ScratchAllocator* _allocator;
+       int _skipBlocks;
+       int _verbosity;
+       int _dataType;
        bool _headless;
 
 #ifdef CONCURRENCY_ENABLED
