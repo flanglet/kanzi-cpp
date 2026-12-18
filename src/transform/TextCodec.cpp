@@ -49,16 +49,22 @@ const int TextCodec::THRESHOLD4 = TextCodec::THRESHOLD3 * 128;
 const int TextCodec::LOG_HASHES_SIZE = 13; // 32 KB
 const kanzi::byte TextCodec::MASK_NOT_TEXT = kanzi::byte(0x80);
 const kanzi::byte TextCodec::MASK_CRLF = kanzi::byte(0x40);
-const kanzi::byte TextCodec::MASK_XML_HTML = kanzi::byte(0x20);
+const kanzi::byte TextCodec::MASK_ELIDE_LIT_SPACE = kanzi::byte(0x20);
 const kanzi::byte TextCodec::MASK_TEXT_CODEC = kanzi::byte(0x10);
 const kanzi::byte TextCodec::MASK_DT = kanzi::byte(0x0F);
 const int TextCodec::MASK_LENGTH = 0x0007FFFF; // 19-bit dictionary index
 
-// V7 ranked dictionary indexes. The one-byte form has 63 usable values
-// because 0x80 is reserved for the case-flip marker. The two-byte form has
-// 8192 values, so the three-byte form starts at index 63 + 8192.
-static const int V7_INDEX_BASE2 = 63;
-static const int V7_INDEX_BASE3 = 8255;
+// Ranked dictionary index thresholds for TextCodec2:
+// - 1-byte indices (0x81..0xBF): 63 entries (0x80 is reserved for case flip).
+// - 2-byte indices: 8192 entries (0xC0..0xDF) in v7, or 14336 entries (0xC0..0xF7) in v8.
+// - 3-byte indices: start at 63 + 8192 = 8255 (0xF0..0xFF) in v7, or 63 + 14336 = 14399 (0xF8..0xFF) in v8.
+static const int V7_INDEX_THRESHOLD2 = 63;
+static const int V7_INDEX_THRESHOLD3 = 8255;
+static const int V8_INDEX_THRESHOLD3 = 14399;
+static const kanzi::byte ESCAPE_2B_TOKEN1 = kanzi::byte(0x1F);
+static const kanzi::byte ESCAPE_2B_TOKEN2 = kanzi::byte(0x1E);
+static const kanzi::byte ESCAPE_3B_TOKEN1 = kanzi::byte(0x1D);
+static const kanzi::byte ESCAPE_3B_TOKEN2 = kanzi::byte(0x1C);
 
 
 
@@ -149,13 +155,15 @@ onePlentyPeriodDefineNormalRevealDrinkAuthorServeNameMomentAgent\
 DocumentActivityAnywayAfraidTypeActiveTrainInterestingRadioDange\
 rGenerationLeafCopyMatchClaimAnyoneSoftwarePartyDeviceCodeLangua\
 geLinkHoweverConfirmCommentCityAnywhereSomewhereDebateDriveHighe\
-rBeautifulOnlineFanPriorityTraditionalSixUnited";
+rBeautifulOnlineFanPriorityTraditionalSixUnited"
+// 16-byte NUL guard so 8/16-byte inline word copies from the static dictionary never over-read.
+"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 
 DictEntry TextCodec::STATIC_DICTIONARY[1024] = {};
 int8 TextCodec::CHAR_TYPE[256] = {};
 const bool TextCodec::INIT = TextCodec::init(TextCodec::CHAR_TYPE);
-const int TextCodec::STATIC_DICT_WORDS = TextCodec::createDictionary(DICT_EN_1024, sizeof(DICT_EN_1024), STATIC_DICTIONARY, 1024, 0);
+const int TextCodec::STATIC_DICT_WORDS = TextCodec::createDictionary(DICT_EN_1024, sizeof(DICT_EN_1024) - 16, STATIC_DICTIONARY, 1024, 0);
 
 bool TextCodec::init(int8 cType[256])
 {
@@ -230,42 +238,7 @@ byte TextCodec::computeStats(const byte block[], int count, uint freqs0[], bool 
         return TextCodec::MASK_NOT_TEXT;
     }
 
-    uint* freqs1 = new uint[65536];
-    memset(&freqs1[0], 0, 65536 * sizeof(uint));
-    uint f0[256] = { 0 };
-    uint f1[256] = { 0 };
-    uint f3[256] = { 0 };
-    uint f2[256] = { 0 };
-    uint8 prv = 0;
-    const uint8* data = reinterpret_cast<const uint8*>(&block[0]);
-    const int count4 = count & -4;
-
-    // Unroll loop
-    for (int i = 0; i < count4; i += 4) {
-        const uint8 cur0 = data[i];
-        const uint8 cur1 = data[i + 1];
-        const uint8 cur2 = data[i + 2];
-        const uint8 cur3 = data[i + 3];
-        f0[cur0]++;
-        f1[cur1]++;
-        f2[cur2]++;
-        f3[cur3]++;
-        freqs1[(prv  * 256) + cur0]++;
-        freqs1[(cur0 * 256) + cur1]++;
-        freqs1[(cur1 * 256) + cur2]++;
-        freqs1[(cur2 * 256) + cur3]++;
-        prv = cur3;
-    }
-
-    for (int i = count4; i < count; i++) {
-        freqs0[data[i]]++;
-        freqs1[(prv * 256) + data[i]]++;
-        prv = data[i];
-    }
-
-    for (int i = 0; i < 256; i++) {
-        freqs0[i] += (f0[i] + f1[i] + f2[i] + f3[i]);
-    }
+    Global::computeHistogram(block, count, freqs0);
 
     // Reject simple alphabets before the text heuristic. Ignore line
     // whitespace so wrapped DNA, Base64, and numeric data are detected too.
@@ -280,10 +253,8 @@ byte TextCodec::computeStats(const byte block[], int count, uint freqs0[], bool 
     freqsSimple['\r'] = 0;
     const Global::DataType simpleType = Global::detectSimpleType(simpleCount, freqsSimple);
 
-    if (simpleType != Global::UNDEFINED) {
-        delete[] freqs1;
+    if (simpleType != Global::UNDEFINED)
         return TextCodec::MASK_NOT_TEXT | byte(simpleType);
-    }
 
     const int cr = int(CR);
     const int lf = int(LF);
@@ -311,58 +282,70 @@ byte TextCodec::computeStats(const byte block[], int count, uint freqs0[], bool 
         }
     }
 
-    byte res = byte(0);
+    const uint8* data = reinterpret_cast<const uint8*>(&block[0]);
 
     if (notText == true) {
-        res = detectType(freqs0, freqs1, count);
+        Global::DataType dt = Global::detectSimpleType(count, freqs0);
+
+        if (dt != Global::UNDEFINED)
+            return TextCodec::MASK_NOT_TEXT | byte(dt);
+
+        // Check 1-byte UTF-8 rules before allocating the 256 KiB pair frequency table.
+        uint sum = freqs0[0xC0] + freqs0[0xC1];
+
+        for (int i = 0xF5; i <= 0xFF; i++)
+            sum += freqs0[i];
+
+        uint sum2 = 0;
+
+        for (int i = 0x80; i <= 0xBF; i++)
+            sum2 += freqs0[i];
+
+        if ((sum != 0) || (sum2 < uint(count / 8)))
+            return TextCodec::MASK_NOT_TEXT;
+
+        uint* freqs1 = new uint[65536];
+        memset(&freqs1[0], 0, 65536 * sizeof(uint));
+        uint8 prv = 0;
+
+        for (int i = 0; i < count; i++) {
+            freqs1[(prv * 256) + data[i]]++;
+            prv = data[i];
+        }
+
+        const byte res = detectType(freqs0, freqs1, count);
         delete[] freqs1;
         return res;
     }
 
-    if (nbBinChars <= count - count / 10) {
-        // Check if likely XML/HTML
-        // Another crude test: check that the frequencies of < and > are similar
-        // and 'high enough'. Also check it is worth to attempt replacing ampersand sequences.
-        // Getting this flag wrong results in a very small compression speed degradation.
-        const int f60 = freqs0[60]; // '<'
-        const int f62 = freqs0[62]; // '>'
-        const int f38 = freqs1[38 * 256 + 97]  + freqs1[38 * 256 + 103] +
-                        freqs1[38 * 256 + 108] + freqs1[38 * 256 + 113]; // '&a', '&g', '&l', '&q'
-        const int minFreq = max((count - nbBinChars) >> 9, 2);
+    byte res = byte(0);
 
-        if ((f60 >= minFreq) && (f62 >= minFreq) && (f38 > 0)) {
-            if (f60 < f62) {
-                if (f60 >= (f62 - f62 / 100))
-                    res |= TextCodec::MASK_XML_HTML;
-            }
-            else if (f62 < f60) {
-                if (f62 >= (f60 - f60 / 100))
-                    res |= TextCodec::MASK_XML_HTML;
-            }
-            else {
-                res |= TextCodec::MASK_XML_HTML;
-            }
-        }
-    }
-
-    // Check CR+LF matches
+    // Check CR+LF matches without allocating a 256 KiB pair frequency table.
     if ((freqs0[cr] != 0) && (freqs0[cr] == freqs0[lf])) {
-        res |= TextCodec::MASK_CRLF;
+        if ((data[0] != lf) && (data[count - 1] != cr)) {
+            bool isCrlf = true;
+            const uint8* p = data;
+            const uint8* end = data + count - 1;
 
-        for (int i = 0; i < 256; i++) {
-            if ((i != lf) && (freqs1[(cr * 256) + i]) != 0) {
-                res &= ~TextCodec::MASK_CRLF;
-                break;
+            while (p < end) {
+                p = static_cast<const uint8*>(memchr(p, cr, size_t(end - p)));
+
+                if (p == nullptr)
+                    break;
+
+                if (p[1] != lf) {
+                    isCrlf = false;
+                    break;
+                }
+
+                p += 2;
             }
 
-            if ((i != cr) && (freqs1[(i * 256) + lf]) != 0) {
-                res &= ~TextCodec::MASK_CRLF;
-                break;
-            }
+            if (isCrlf == true)
+                res |= TextCodec::MASK_CRLF;
         }
     }
 
-    delete[] freqs1;
     return res;
 }
 
@@ -458,7 +441,7 @@ TextCodec::TextCodec()
     _delegate = nullptr;
     _pCtx = nullptr;
     _encodingType = 0;
-    _bsVersion = 7;
+    _bsVersion = 8;
     setEncodingType(1);
 }
 
@@ -467,7 +450,7 @@ TextCodec::TextCodec(Context& ctx)
     _delegate = nullptr;
     _pCtx = &ctx;
     _encodingType = 0;
-    _bsVersion = ctx.getInt("bsVersion", 7);
+    _bsVersion = ctx.getInt("bsVersion", 8);
     setEncodingType(ctx.getInt("textcodec", 1));
 }
 
@@ -557,8 +540,13 @@ TextCodec1::TextCodec1()
     _hashMask = (1 << _logHashSize) - 1;
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
+    _bsVersion = 8;
     _escapes[0] = TextCodec::ESCAPE_TOKEN2;
     _escapes[1] = TextCodec::ESCAPE_TOKEN1;
+    _escapes[2] = ESCAPE_3B_TOKEN2;
+    _escapes[3] = ESCAPE_3B_TOKEN1;
+    _escapes[4] = ESCAPE_2B_TOKEN2;
+    _escapes[5] = ESCAPE_2B_TOKEN1;
     _pCtx = nullptr;
 }
 
@@ -577,8 +565,13 @@ TextCodec1::TextCodec1(Context& ctx)
     _hashMask = (1 << _logHashSize) - 1;
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
+    _bsVersion = ctx.getInt("bsVersion", 8);
     _escapes[0] = TextCodec::ESCAPE_TOKEN2;
     _escapes[1] = TextCodec::ESCAPE_TOKEN1;
+    _escapes[2] = ESCAPE_3B_TOKEN2;
+    _escapes[3] = ESCAPE_3B_TOKEN1;
+    _escapes[4] = ESCAPE_2B_TOKEN2;
+    _escapes[5] = ESCAPE_2B_TOKEN1;
     _pCtx = &ctx;
 }
 
@@ -586,40 +579,44 @@ void TextCodec1::reset(int count)
 {
     // Select an appropriate initial dictionary size
     const int log = count < 1024 ? 13 : max(min(Global::log2(uint32(count / 128)), 18), 13);
-    _dictSize = max(TextCodec::STATIC_DICT_WORDS + 2, 1 << log);
+    const int nbEscapes = (_bsVersion >= 8) ? 6 : 2;
+    _dictSize = max(TextCodec::STATIC_DICT_WORDS + nbEscapes, 1 << log);
     const int mapSize = 1 << _logHashSize;
 
     if (_dictMap == nullptr)
         _dictMap = new uint32[mapSize];
 
-    for (int i = 0; i < mapSize; i++)
-        _dictMap[i] = 0;
+    memset(&_dictMap[0], 0, size_t(mapSize) * sizeof(uint32));
 
     if ((_dictList == nullptr) || (_dictCapacity < _dictSize)) {
         DictEntry* newDict = new DictEntry[_dictSize];
         delete[] _dictList;
         _dictList = newDict;
         _dictCapacity = _dictSize;
+    }
+
+    // Always restore static dictionary entries (inverse() overwrites <=8-byte entries with inline _word)
 #if __cplusplus >= 201103L
-        memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
+    memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
 #else
-        for (int i = 0; i < TextCodec::STATIC_DICT_WORDS; i++)
-            _dictList[i] = TextCodec::STATIC_DICTIONARY[i];
+    for (int i = 0; i < TextCodec::STATIC_DICT_WORDS; i++)
+        _dictList[i] = TextCodec::STATIC_DICTIONARY[i];
 #endif
 
-        // Add special entries at end of static dictionary
-        _staticDictSize = TextCodec::STATIC_DICT_WORDS;
-        _dictList[_staticDictSize] = DictEntry(&_escapes[0], 0, _staticDictSize, 1);
-        _dictList[_staticDictSize + 1] = DictEntry(&_escapes[1], 0, _staticDictSize + 1, 1);
-        _staticDictSize += 2;
+    // Add special entries at end of static dictionary
+    _staticDictSize = TextCodec::STATIC_DICT_WORDS;
+
+    for (int i = 0; i < nbEscapes; i++) {
+        _dictList[_staticDictSize] = DictEntry(&_escapes[i], 0, _staticDictSize, 1);
+        _staticDictSize++;
     }
 
     for (int i = 0; i < _staticDictSize; i++)
         _dictMap[_dictList[i]._hash & _hashMask] = uint32(i + 1);
 
-    // Pre-allocate all dictionary entries
+    // Clear dynamic dictionary pointers so slot reuse only unmaps populated entries.
     for (int i = _staticDictSize; i < _dictSize; i++)
-        _dictList[i] = DictEntry(nullptr, 0, i);
+        _dictList[i]._ptr = nullptr;
 }
 
 bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int count)
@@ -683,8 +680,13 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
         if (cType == 0) {
             if (srcIdx - delimAnchor == 1) {
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
                 h1 = uint(TextCodec::HASH1) * uint(TextCodec::HASH1) ^ uint(cur) * uint(TextCodec::HASH2);
                 h2 = uint(TextCodec::HASH1) * uint(TextCodec::HASH1) ^ (uint(cur) ^ 0x20U) * uint(TextCodec::HASH2);
+#else
+                h1 = uint(uint64(TextCodec::HASH1) * uint(TextCodec::HASH1)) ^ uint(cur) * uint(TextCodec::HASH2);
+                h2 = uint(uint64(TextCodec::HASH1) * uint(TextCodec::HASH1)) ^ (uint(cur) ^ 0x20U) * uint(TextCodec::HASH2);
+#endif
             }
             else {
                 h1 = h1 * TextCodec::HASH1 ^ uint(cur) * TextCodec::HASH2;
@@ -726,13 +728,13 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
                     if (((length > 3) || ((length == 3) && (words < TextCodec::THRESHOLD2))) && (pe1 == nullptr)) {
                         DictEntry* pe3 = &_dictList[words];
 
-                        if ((pe3->_data & TextCodec::MASK_LENGTH) >= _staticDictSize) {
-                            // Reuse old entry
+                        // Unmap the previous entry only if this slot was already populated.
+                        if (pe3->_ptr != nullptr)
                             _dictMap[pe3->_hash & _hashMask] = 0;
-                            pe3->_ptr = &src[delimAnchor + 1];
-                            pe3->_hash = h1;
-                            pe3->_data = (length << 24) | words;
-                        }
+
+                        pe3->_ptr = &src[delimAnchor + 1];
+                        pe3->_hash = h1;
+                        pe3->_data = (length << 24) | words;
 
                         // Update hash map
                         _dictMap[h1 & _hashMask] = uint32(words + 1);
@@ -764,8 +766,7 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
                         break;
                     }
 
-                    dst[dstIdx++] = (pe == pe1) ? TextCodec::ESCAPE_TOKEN1 : TextCodec::ESCAPE_TOKEN2;
-                    dstIdx += emitWordIndex(&dst[dstIdx], pe->_data & TextCodec::MASK_LENGTH);
+                    dstIdx += emitWordIndex(&dst[dstIdx], pe->_data & TextCodec::MASK_LENGTH, (pe == pe1) ? 1 : 0);
                     emitAnchor = delimAnchor + 1 + int(pe->_data >> 24);
                 }
             }
@@ -812,7 +813,7 @@ bool TextCodec1::expandDictionary()
     }
 
     for (int i = _dictSize; i < newDictSize; i++)
-        _dictList[i] = DictEntry(nullptr, 0, i);
+        _dictList[i]._ptr = nullptr;
 
     // Rebuild map in the same order after dictionary growth.
     for (int i = 0; i < _dictSize; i++) {
@@ -844,18 +845,30 @@ int TextCodec1::emitSymbols(const byte src[], byte dst[], const int srcEnd, cons
         switch (cur) {
         case TextCodec::ESCAPE_TOKEN1:
         case TextCodec::ESCAPE_TOKEN2: {
-            // Emit special word
-            dst[dstIdx++] = TextCodec::ESCAPE_TOKEN1;
-            const int idx = (cur == TextCodec::ESCAPE_TOKEN1) ? _staticDictSize - 1 : _staticDictSize - 2;
-            int lenIdx = 1;
-
-            if (idx >= TextCodec::THRESHOLD1)
-                lenIdx = (idx >= TextCodec::THRESHOLD2) ? 3 : 2;
-
-            if (dstIdx + lenIdx >= dstEnd)
+            if (dstIdx + 3 >= dstEnd)
                 return -1;
 
-            dstIdx += emitWordIndex(&dst[dstIdx], idx);
+            // Emit special word
+            const int idx = (cur == TextCodec::ESCAPE_TOKEN1) ? TextCodec::STATIC_DICT_WORDS + 1 : TextCodec::STATIC_DICT_WORDS;
+            dstIdx += emitWordIndex(&dst[dstIdx], idx, 1);
+            break;
+        }
+
+        case ESCAPE_3B_TOKEN2:
+        case ESCAPE_3B_TOKEN1:
+        case ESCAPE_2B_TOKEN2:
+        case ESCAPE_2B_TOKEN1: {
+            if (_bsVersion >= 8) {
+                if (dstIdx + 3 >= dstEnd)
+                    return -1;
+
+                const int idx = TextCodec::STATIC_DICT_WORDS + 2 + int(cur) - int(ESCAPE_3B_TOKEN2);
+                dstIdx += emitWordIndex(&dst[dstIdx], idx, 1);
+            }
+            else {
+                dst[dstIdx++] = cur;
+            }
+
             break;
         }
 
@@ -880,24 +893,51 @@ int TextCodec1::emitSymbols(const byte src[], byte dst[], const int srcEnd, cons
     return dstIdx;
 }
 
-int TextCodec1::emitWordIndex(byte dst[], int val)
+int TextCodec1::emitWordIndex(byte dst[], int val, int mask) const
 {
-    // Emit word index (varint 5 bits + 7 bits + 7 bits)
-    if (val >= TextCodec::THRESHOLD1) {
-        if (val >= TextCodec::THRESHOLD2) {
-            dst[0] = byte(0xE0 | (val >> 14));
-            dst[1] = byte(0x80 | (val >> 7));
-            dst[2] = byte(0x7F & val);
+    if (_bsVersion >= 8) {
+        // Use separate escape pairs per index byte length and set bit 7 only on
+        // the trailing byte of multi-byte indices so trailing index bytes do not
+        // collide with ASCII text while keeping high-bit density below TPAQX's
+        // 25% binary-mode threshold.
+        if (val < TextCodec::THRESHOLD1) {
+            dst[0] = byte(int(TextCodec::ESCAPE_TOKEN2) | mask);
+            dst[1] = byte(val);
+            return 2;
+        }
+
+        if (val < TextCodec::THRESHOLD2) {
+            dst[0] = byte(int(ESCAPE_2B_TOKEN2) | mask);
+            dst[1] = byte(val >> 7);
+            dst[2] = byte(0x80 | (val & 0x7F));
             return 3;
         }
 
-        dst[0] = byte(0x80 | (val >> 7));
-        dst[1] = byte(0x7F & val);
-        return 2;
+        dst[0] = byte(int(ESCAPE_3B_TOKEN2) | mask);
+        dst[1] = byte(val >> 14);
+        dst[2] = byte((val >> 7) & 0x7F);
+        dst[3] = byte(0x80 | (val & 0x7F));
+        return 4;
     }
 
-    dst[0] = byte(val);
-    return 1;
+    dst[0] = byte(int(TextCodec::ESCAPE_TOKEN2) | mask);
+
+    // Emit word index (varint 5 bits + 7 bits + 7 bits)
+    if (val >= TextCodec::THRESHOLD1) {
+        if (val >= TextCodec::THRESHOLD2) {
+            dst[1] = byte(0xE0 | (val >> 14));
+            dst[2] = byte(0x80 | (val >> 7));
+            dst[3] = byte(0x7F & val);
+            return 4;
+        }
+
+        dst[1] = byte(0x80 | (val >> 7));
+        dst[2] = byte(0x7F & val);
+        return 3;
+    }
+
+    dst[1] = byte(val);
+    return 2;
 }
 
 bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int count)
@@ -907,6 +947,16 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
     const int dstEnd = output._length - output._index;
     reset(dstEnd);
+
+    // Pack static words with length <= 8 inline into DictEntry::_word
+    for (int i = 0; i < _staticDictSize; i++) {
+        const int len = (_dictList[i]._data >> 24) & 0xFF;
+
+        if (len == 1)
+            _dictList[i]._word = uint64(_dictList[i]._ptr[0]);
+        else if (len <= 8)
+            _dictList[i]._word = uint64(LittleEndian::readLong64(_dictList[i]._ptr));
+    }
     const byte* src = &input._array[input._index];
     byte* dst = &output._array[output._index];
     _isCRLF = int(src[0] & TextCodec::MASK_CRLF) != 0;
@@ -925,16 +975,21 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
         const int8 cType = TextCodec::getType(cur);
 
         if (cType == 0) {
-            dst[dstIdx] = src[srcIdx];
+            // Copy contiguous literal runs in a tight inner loop.
+            dst[dstIdx++] = cur;
             srcIdx++;
-            dstIdx++;
+
+            while ((srcIdx < srcEnd) && (dstIdx < dstEnd) && (TextCodec::getType(src[srcIdx]) == 0))
+                dst[dstIdx++] = src[srcIdx++];
+
             continue;
         }
 
         if ((srcIdx > delimAnchor + 3) && (cType > 0)) {
             const int length = srcIdx - delimAnchor - 1; // length > 2
 
-            if (length <= TextCodec::MAX_WORD_LENGTH) {
+            // Only hash and probe when the word is eligible for insertion into an empty slot.
+            if ((length <= TextCodec::MAX_WORD_LENGTH) && ((length > 3) || (words < TextCodec::THRESHOLD2))) {
                 uint h1 = TextCodec::HASH1;
                 h1 = h1 * TextCodec::HASH1 ^ uint(src[delimAnchor + 1]) * TextCodec::HASH2;
                 h1 = h1 * TextCodec::HASH1 ^ uint(src[delimAnchor + 2]) * TextCodec::HASH2;
@@ -942,39 +997,40 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
                 for (int i = delimAnchor + 3; i < srcIdx; i++)
                     h1 = h1 * TextCodec::HASH1 ^ uint(src[i]) * TextCodec::HASH2;
 
-                // Lookup word in dictionary
-                DictEntry* pe = nullptr;
-                const uint32 mapIndex1 = _dictMap[h1 & _hashMask];
-                DictEntry* pe1 = (mapIndex1 == 0) ? nullptr : &_dictList[mapIndex1 - 1];
+                if (_dictMap[h1 & _hashMask] == 0) {
+                    DictEntry& e = _dictList[words];
 
-                // A hash collision check is not needed here: insertion is only allowed when
-                // the hash slot is null, so the candidate contents cannot affect the outcome.
-                if ((pe1 != nullptr) && (pe1->_hash == h1) && ((pe1->_data >> 24) == length))
-                    pe = pe1;
+                    // Unmap the previous entry; v7 and earlier also cleared bucket 0 on first use.
+                    if (words < maxWords)
+                        _dictMap[e._hash & _hashMask] = 0;
+                    else if (_bsVersion < 8)
+                        _dictMap[0] = 0;
 
-                if (pe == nullptr) {
-                    // Word not found in the dictionary or hash collision.
-                    // Replace entry if not in static dictionary
-                    if (((length > 3) || (words < TextCodec::THRESHOLD2)) && (pe1 == nullptr)) {
-                        DictEntry& e = _dictList[words];
-
-                        if ((e._data & TextCodec::MASK_LENGTH) >= _staticDictSize) {
-                            // Reuse old entry
-                            _dictMap[e._hash & _hashMask] = 0;
-                            e._ptr = &src[delimAnchor + 1];
-                            e._hash = h1;
-                            e._data = (length << 24) | words;
+                    if (length <= 8) {
+                        if (KANZI_LIKELY(delimAnchor + 9 <= srcEnd)) {
+                            e._word = uint64(LittleEndian::readLong64(&src[delimAnchor + 1]));
                         }
-
-                        _dictMap[h1 & _hashMask] = uint32(words + 1);
-                        words++;
-                        maxWords = max(maxWords, words);
-
-                        // Dictionary full ? Expand or reset index to end of static dictionary
-                        if (words >= _dictSize) {
-                            if (expandDictionary() == false)
-                                words = _staticDictSize;
+                        else {
+                            kanzi::byte tmp[8] = { kanzi::byte(0) };
+                            memcpy(tmp, &src[delimAnchor + 1], size_t(length));
+                            e._word = uint64(LittleEndian::readLong64(tmp));
                         }
+                    }
+                    else {
+                        e._ptr = &src[delimAnchor + 1];
+                    }
+
+                    e._hash = h1;
+                    e._data = (length << 24) | words;
+
+                    _dictMap[h1 & _hashMask] = uint32(words + 1);
+                    words++;
+                    maxWords = max(maxWords, words);
+
+                    // Dictionary full ? Expand or reset index to end of static dictionary
+                    if (words >= _dictSize) {
+                        if (expandDictionary() == false)
+                            words = _staticDictSize;
                     }
                 }
             }
@@ -982,9 +1038,9 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
         srcIdx++;
 
-        if ((cur == TextCodec::ESCAPE_TOKEN1) || (cur == TextCodec::ESCAPE_TOKEN2)) {
+        if ((cur == TextCodec::ESCAPE_TOKEN1) || (cur == TextCodec::ESCAPE_TOKEN2) ||
+            ((_bsVersion >= 8) && (cur >= ESCAPE_3B_TOKEN2) && (cur <= ESCAPE_2B_TOKEN1))) {
             // Word in dictionary
-            // Read word index (varint 5 bits + 7 bits + 7 bits)
             if (srcIdx >= srcEnd) {
                 res = false;
                 break;
@@ -992,7 +1048,56 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
             int idx = int(src[srcIdx++]);
 
-            if (idx >= 128) {
+            if (_bsVersion >= 8) {
+                if (cur <= TextCodec::ESCAPE_TOKEN1) {
+                    if (KANZI_UNLIKELY(idx >= 128)) {
+                        res = false;
+                        break;
+                    }
+                }
+                else if (cur >= ESCAPE_2B_TOKEN2) {
+                    if (srcIdx >= srcEnd) {
+                        res = false;
+                        break;
+                    }
+
+                    const int idx2 = int(src[srcIdx++]);
+
+                    if (KANZI_UNLIKELY(((idx & 0x80) != 0) || ((idx2 & 0x80) == 0))) {
+                        res = false;
+                        break;
+                    }
+
+                    idx = (idx << 7) | (idx2 & 0x7F);
+
+                    if (KANZI_UNLIKELY((idx < TextCodec::THRESHOLD1) || (idx >= maxWords))) {
+                        res = false;
+                        break;
+                    }
+                }
+                else {
+                    if (srcEnd - srcIdx < 2) {
+                        res = false;
+                        break;
+                    }
+
+                    const int idx2 = int(src[srcIdx++]);
+                    const int idx3 = int(src[srcIdx++]);
+
+                    if (KANZI_UNLIKELY(((idx & 0xE0) != 0) || ((idx2 & 0x80) != 0) || ((idx3 & 0x80) == 0))) {
+                        res = false;
+                        break;
+                    }
+
+                    idx = (idx << 14) | (idx2 << 7) | (idx3 & 0x7F);
+
+                    if (KANZI_UNLIKELY((idx < TextCodec::THRESHOLD2) || (idx >= maxWords))) {
+                        res = false;
+                        break;
+                    }
+                }
+            }
+            else if (idx >= 128) {
                 if (srcIdx >= srcEnd) {
                     res = false;
                     break;
@@ -1019,10 +1124,12 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
                 }
             }
 
-            const int length = (_dictList[idx]._data >> 24) & 0xFF;
+            const DictEntry& entry = _dictList[idx];
+            const int length = (entry._data >> 24) & 0xFF;
+            const kanzi::byte flipMask = kanzi::byte(((int(cur) & 1) ^ 1) << 5);
 
             // Emit word
-            if (length > 1) {
+            if (KANZI_LIKELY(length > 1)) {
                 // Add space if only delimiter between 2 words (not an escaped delimiter)
                 if (wordRun == true)
                     dst[dstIdx++] = TextCodec::SP;
@@ -1030,31 +1137,52 @@ bool TextCodec1::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int 
                 // Regular word entry
                 wordRun = true;
                 delimAnchor = srcIdx;
-            }
-            else {
-                if (KANZI_UNLIKELY(length == 0)) {
-                   res = false;
-                   break;
+
+                if (KANZI_LIKELY((length <= 8) && (dstIdx + 8 <= dstEnd))) {
+                    // Emit inline characters directly from entry._word with in-register case flip
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(entry._word ^ uint64(flipMask)));
+                }
+                else if (length <= 8) {
+                    if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
+                        res = false;
+                        break;
+                    }
+
+                    kanzi::byte tmp[8];
+                    LittleEndian::writeLong64(tmp, int64(entry._word ^ uint64(flipMask)));
+                    memcpy(&dst[dstIdx], tmp, size_t(length));
+                }
+                else if (KANZI_LIKELY((dstIdx + 16 <= dstEnd) && (srcIdx + 16 <= srcEnd) && (length <= 16))) {
+                    // Fast inline 16-byte copy: safe because static words have 16-byte
+                    // trailing guard padding and dynamic words lie strictly before src + srcIdx.
+                    const kanzi::byte* wptr = entry._ptr;
+                    const uint64 w0 = uint64(LittleEndian::readLong64(wptr)) ^ uint64(flipMask);
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(w0));
+                    memcpy(&dst[dstIdx + 8], wptr + 8, 8);
+                }
+                else {
+                    if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
+                        res = false;
+                        break;
+                    }
+
+                    memcpy(&dst[dstIdx], entry._ptr, length);
+                    dst[dstIdx] ^= flipMask;
                 }
 
-                // Escape entry
+                dstIdx += length;
+            }
+            else {
+                if (KANZI_UNLIKELY((length == 0) || (dstIdx >= dstEnd))) {
+                    res = false;
+                    break;
+                }
+
+                // Escape entry (1 byte)
                 wordRun = false;
                 delimAnchor = srcIdx - 1;
+                dst[dstIdx++] = kanzi::byte(entry._word) ^ flipMask;
             }
-
-            // Sanity check
-            if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
-                res = false;
-                break;
-            }
-
-            memcpy(&dst[dstIdx], _dictList[idx]._ptr, length);
-
-            // Flip case of first character ?
-            if (cur == TextCodec::ESCAPE_TOKEN2)
-               dst[dstIdx] ^= byte(0x20);
-
-            dstIdx += length;
         }
         else {
             wordRun = false;
@@ -1094,7 +1222,7 @@ TextCodec2::TextCodec2()
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
     _pCtx = nullptr;
-    _bsVersion = 7;
+    _bsVersion = 8;
 }
 
 TextCodec2::TextCodec2(Context& ctx)
@@ -1112,7 +1240,7 @@ TextCodec2::TextCodec2(Context& ctx)
     _staticDictSize = TextCodec::STATIC_DICT_WORDS;
     _isCRLF = false;
     _pCtx = &ctx;
-    _bsVersion = ctx.getInt("bsVersion", 7);
+    _bsVersion = ctx.getInt("bsVersion", 8);
 }
 
 void TextCodec2::reset(int count)
@@ -1125,28 +1253,29 @@ void TextCodec2::reset(int count)
     if (_dictMap == nullptr)
         _dictMap = new uint32[mapSize];
 
-    for (int i = 0; i < mapSize; i++)
-        _dictMap[i] = 0;
+    memset(&_dictMap[0], 0, size_t(mapSize) * sizeof(uint32));
 
     if ((_dictList == nullptr) || (_dictCapacity < _dictSize)) {
         DictEntry* newDict = new DictEntry[_dictSize];
         delete[] _dictList;
         _dictList = newDict;
         _dictCapacity = _dictSize;
-#if __cplusplus >= 201103L
-        memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
-#else
-        for (int i = 0; i < TextCodec::STATIC_DICT_WORDS; i++)
-            _dictList[i] = TextCodec::STATIC_DICTIONARY[i];
-#endif
     }
+
+    // Always restore static dictionary entries (inverse() overwrites <=8-byte entries with inline _word)
+#if __cplusplus >= 201103L
+    memcpy(&_dictList[0], &TextCodec::STATIC_DICTIONARY[0], sizeof(TextCodec::STATIC_DICTIONARY));
+#else
+    for (int i = 0; i < TextCodec::STATIC_DICT_WORDS; i++)
+        _dictList[i] = TextCodec::STATIC_DICTIONARY[i];
+#endif
 
     for (int i = 0; i < _staticDictSize; i++)
         _dictMap[_dictList[i]._hash & _hashMask] = uint32(i + 1);
 
-    // Pre-allocate all dictionary entries
+    // Clear dynamic dictionary pointers so slot reuse only unmaps populated entries.
     for (int i = _staticDictSize; i < _dictSize; i++)
-        _dictList[i] = DictEntry(nullptr, 0, i);
+        _dictList[i]._ptr = nullptr;
 }
 
 bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int count)
@@ -1184,12 +1313,24 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
     const int srcEnd = count;
     const int dstEnd = getMaxEncodedLength(count);
     const int dstEnd3 = dstEnd - 3;
+    const int threshold3 = (_bsVersion >= 8) ? V8_INDEX_THRESHOLD3 : V7_INDEX_THRESHOLD3;
+    bool elideLitSpace = (_bsVersion >= 8);
+
+    if (elideLitSpace && (_pCtx != nullptr)) {
+        string tr = _pCtx->getString("transform");
+        transform(tr.begin(), tr.end(), tr.begin(), safeToUpper);
+
+        if (tr.find("BWT") != string::npos)
+            elideLitSpace = false;
+    }
+
     int emitAnchor = 0;
     int words = _staticDictSize;
+    bool prevWasWord = false;
 
     // DOS encoded end of line (CR+LF) ?
     _isCRLF = (mode & TextCodec::MASK_CRLF) != byte(0);
-    dst[0] = mode;
+    dst[0] = elideLitSpace ? (mode | TextCodec::MASK_ELIDE_LIT_SPACE) : mode;
     bool res = true;
     int srcIdx = 0;
     int dstIdx = 1;
@@ -1210,8 +1351,13 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
         if (cType == 0) {
             if (srcIdx - delimAnchor == 1) {
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
                 h1 = uint(TextCodec::HASH1) * uint(TextCodec::HASH1) ^ uint(cur) * uint(TextCodec::HASH2);
                 h2 = uint(TextCodec::HASH1) * uint(TextCodec::HASH1) ^ (uint(cur) ^ 0x20U) * uint(TextCodec::HASH2);
+#else
+                h1 = uint(uint64(TextCodec::HASH1) * uint(TextCodec::HASH1)) ^ uint(cur) * uint(TextCodec::HASH2);
+                h2 = uint(uint64(TextCodec::HASH1) * uint(TextCodec::HASH1)) ^ (uint(cur) ^ 0x20U) * uint(TextCodec::HASH2);
+#endif
             }
             else {
                 h1 = h1 * TextCodec::HASH1 ^ uint(cur) * TextCodec::HASH2;
@@ -1253,13 +1399,13 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
                     if (((length > 3) || ((length == 3) && (words < TextCodec::THRESHOLD2))) && (pe1 == nullptr)) {
                         DictEntry* pe3 = &_dictList[words];
 
-                        if ((pe3->_data & TextCodec::MASK_LENGTH) >= _staticDictSize) {
-                            // Reuse old entry
+                        // Unmap the previous entry only if this slot was already populated.
+                        if (pe3->_ptr != nullptr)
                             _dictMap[pe3->_hash & _hashMask] = 0;
-                            pe3->_ptr = &src[delimAnchor + 1];
-                            pe3->_hash = h1;
-                            pe3->_data = (length << 24) | words;
-                        }
+
+                        pe3->_ptr = &src[delimAnchor + 1];
+                        pe3->_hash = h1;
+                        pe3->_data = (length << 24) | words;
 
                         // Update hash map
                         _dictMap[h1 & _hashMask] = uint32(words + 1);
@@ -1274,9 +1420,23 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
                 }
                 else {
                     // Word found in the dictionary
-                    // Skip space if only delimiter between 2 word references
-                    if ((emitAnchor != delimAnchor) || (src[delimAnchor] != TextCodec::SP)) {
-                        const int dIdx = emitSymbols(&src[emitAnchor], &dst[dstIdx], delimAnchor + 1 - emitAnchor, dstEnd - dstIdx);
+                    // Skip space for dict+SP+dict, and (when elideLitSpace) dict+SP+lit and lit+SP+dict
+                    int emitStart = emitAnchor;
+                    int emitEnd = delimAnchor + 1;
+
+                    if (elideLitSpace) {
+                        if ((prevWasWord == true) && (emitStart < delimAnchor) && (src[emitStart] == TextCodec::SP) && (TextCodec::getType(src[emitStart + 1]) == 0))
+                            emitStart++;
+
+                        if ((emitStart < delimAnchor) && (src[delimAnchor] == TextCodec::SP) && (TextCodec::getType(src[delimAnchor - 1]) == 0))
+                            emitEnd = delimAnchor;
+                    }
+
+                    if ((emitStart == delimAnchor) && (src[delimAnchor] == TextCodec::SP))
+                        emitEnd = delimAnchor;
+
+                    if (emitStart < emitEnd) {
+                        const int dIdx = emitSymbols(&src[emitStart], &dst[dstIdx], emitEnd - emitStart, dstEnd - dstIdx);
 
                         if (dIdx < 0) {
                             res = false;
@@ -1294,8 +1454,9 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
                     // Case flip is encoded as 0x80
                     dst[dstIdx] = TextCodec::MASK_FLIP_CASE;
                     dstIdx += (pe == pe1 ? 0 : 1);
-                    dstIdx += emitWordIndex(&dst[dstIdx], pe->_data & TextCodec::MASK_LENGTH);
+                    dstIdx += emitWordIndex(&dst[dstIdx], pe->_data & TextCodec::MASK_LENGTH, threshold3);
                     emitAnchor = delimAnchor + 1 + (pe->_data >> 24);
+                    prevWasWord = true;
                 }
             }
         }
@@ -1307,7 +1468,12 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
 
     if (res == true) {
         // Emit last symbols
-        const int dIdx = emitSymbols(&src[emitAnchor], &dst[dstIdx], srcEnd - emitAnchor, dstEnd - dstIdx);
+        int emitStart = emitAnchor;
+
+        if (elideLitSpace && (prevWasWord == true) && (emitStart + 1 < srcEnd) && (src[emitStart] == TextCodec::SP) && (TextCodec::getType(src[emitStart + 1]) == 0))
+            emitStart++;
+
+        const int dIdx = emitSymbols(&src[emitStart], &dst[dstIdx], srcEnd - emitStart, dstEnd - dstIdx);
 
         if (dIdx < 0)
             res = false;
@@ -1341,7 +1507,7 @@ bool TextCodec2::expandDictionary()
     }
 
     for (int i = _dictSize; i < newDictSize; i++)
-        _dictList[i] = DictEntry(nullptr, 0, i);
+        _dictList[i]._ptr = nullptr;
 
     // Rebuild map in the same order after dictionary growth.
     for (int i = 0; i < _dictSize; i++) {
@@ -1432,25 +1598,26 @@ int TextCodec2::emitSymbols(const byte src[], byte dst[], const int srcEnd, cons
     return dstIdx;
 }
 
-int TextCodec2::emitWordIndex(kanzi::byte dst[], int wIdx)
+int TextCodec2::emitWordIndex(kanzi::byte dst[], int wIdx, int threshold3)
 {
     // 0x80 is reserved to first symbol case flip
-    if (wIdx < V7_INDEX_BASE2) {
+    if (wIdx < V7_INDEX_THRESHOLD2) {
         dst[0] = kanzi::byte(0x81 + wIdx);
         return 1;
     }
 
-    if (wIdx < V7_INDEX_BASE3) {
+    if (wIdx < threshold3) {
         // Encode the rank relative to the one-byte range.
-        wIdx -= V7_INDEX_BASE2;
+        wIdx -= V7_INDEX_THRESHOLD2;
         dst[0] = kanzi::byte(0xC0 | (wIdx >> 8));
         dst[1] = kanzi::byte(wIdx);
         return 2;
     }
 
     // Encode the rank relative to the one- and two-byte ranges.
-    wIdx -= V7_INDEX_BASE3;
-    dst[0] = kanzi::byte(0xF0 | (wIdx >> 16));
+    wIdx -= threshold3;
+    const int prefix3 = (threshold3 == V8_INDEX_THRESHOLD3) ? 0xF8 : 0xF0;
+    dst[0] = kanzi::byte(prefix3 | (wIdx >> 16));
     dst[1] = kanzi::byte(wIdx >> 8);
     dst[2] = kanzi::byte(wIdx);
     return 3;
@@ -1463,10 +1630,17 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
     const int dstEnd = output._length - output._index;
     reset(dstEnd);
+
+    // Pack static words with length <= 8 inline into DictEntry::_word
+    for (int i = 0; i < _staticDictSize; i++) {
+        if (((_dictList[i]._data >> 24) & 0xFF) <= 8)
+            _dictList[i]._word = uint64(LittleEndian::readLong64(_dictList[i]._ptr));
+    }
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
     _isCRLF = (src[0] & TextCodec::MASK_CRLF) != kanzi::byte(0);
     const bool isCRLF = _isCRLF;
+    const bool elideLitSpace = (_bsVersion >= 8) && ((src[0] & TextCodec::MASK_ELIDE_LIT_SPACE) != kanzi::byte(0));
     int srcIdx = 1;
     int dstIdx = 0;
     const int srcEnd = count;
@@ -1474,24 +1648,48 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     int words = _staticDictSize;
     int maxWords = _staticDictSize;
     bool wordRun = false;
+    bool prevWasLit = false;
     bool res = true;
     const bool oldEncoding = _bsVersion < 6;
+    const bool rankedEncoding = _bsVersion >= 7;
+    const int twoByteMask = (_bsVersion >= 8) ? 0x3F : 0x1F;
+    const int threshold3 = (_bsVersion >= 8) ? V8_INDEX_THRESHOLD3 : V7_INDEX_THRESHOLD3;
 
     while ((srcIdx < srcEnd) && (dstIdx < dstEnd)) {
         kanzi::byte cur = src[srcIdx];
         const int8 cType = TextCodec::getType(cur);
 
         if (cType == 0) {
-            dst[dstIdx] = src[srcIdx];
+            if (elideLitSpace && (wordRun == true)) {
+                dst[dstIdx++] = TextCodec::SP;
+                wordRun = false;
+
+                if (KANZI_UNLIKELY(dstIdx >= dstEnd)) {
+                    res = false;
+                    break;
+                }
+            }
+
+            if (elideLitSpace) {
+                delimAnchor = srcIdx - 1;
+                prevWasLit = true;
+            }
+
+            // Copy contiguous literal runs in a tight inner loop.
+            dst[dstIdx++] = cur;
             srcIdx++;
-            dstIdx++;
+
+            while ((srcIdx < srcEnd) && (dstIdx < dstEnd) && (TextCodec::getType(src[srcIdx]) == 0))
+                dst[dstIdx++] = src[srcIdx++];
+
             continue;
         }
 
-        if ((srcIdx > delimAnchor + 3) && (cType > 0)) {
+        if ((srcIdx > delimAnchor + 3) && ((cType > 0) || (elideLitSpace && prevWasLit && (cur >= TextCodec::MASK_80)))) {
             const int length = srcIdx - delimAnchor - 1; // length > 2
 
-            if (length <= TextCodec::MAX_WORD_LENGTH) {
+            // Only hash and probe when the word is eligible for insertion into an empty slot.
+            if ((length <= TextCodec::MAX_WORD_LENGTH) && ((length > 3) || (words < TextCodec::THRESHOLD2))) {
                 uint h1 = TextCodec::HASH1;
                 h1 = h1 * TextCodec::HASH1 ^ uint(src[delimAnchor + 1]) * TextCodec::HASH2;
                 h1 = h1 * TextCodec::HASH1 ^ uint(src[delimAnchor + 2]) * TextCodec::HASH2;
@@ -1499,39 +1697,40 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                 for (int i = delimAnchor + 3; i < srcIdx; i++)
                     h1 = h1 * TextCodec::HASH1 ^ uint(src[i]) * TextCodec::HASH2;
 
-                // Lookup word in dictionary
-                DictEntry* pe = nullptr;
-                const uint32 mapIndex1 = _dictMap[h1 & _hashMask];
-                DictEntry* pe1 = (mapIndex1 == 0) ? nullptr : &_dictList[mapIndex1 - 1];
+                if (_dictMap[h1 & _hashMask] == 0) {
+                    DictEntry& e = _dictList[words];
 
-                // A hash collision check is not needed here: insertion is only allowed when
-                // the hash slot is null, so the candidate contents cannot affect the outcome.
-                if ((pe1 != nullptr) && (pe1->_hash == h1) && ((pe1->_data >> 24) == length))
-                    pe = pe1;
+                    // Unmap the previous entry; v7 and earlier also cleared bucket 0 on first use.
+                    if (words < maxWords)
+                        _dictMap[e._hash & _hashMask] = 0;
+                    else if (_bsVersion < 8)
+                        _dictMap[0] = 0;
 
-                if (pe == nullptr) {
-                    // Word not found in the dictionary or hash collision.
-                    // Replace entry if not in static dictionary
-                    if (((length > 3) || (words < TextCodec::THRESHOLD2)) && (pe1 == nullptr)) {
-                        DictEntry& e = _dictList[words];
-
-                        if ((e._data & TextCodec::MASK_LENGTH) >= _staticDictSize) {
-                            // Reuse old entry
-                            _dictMap[e._hash & _hashMask] = 0;
-                            e._ptr = &src[delimAnchor + 1];
-                            e._hash = h1;
-                            e._data = (length << 24) | words;
+                    if (length <= 8) {
+                        if (KANZI_LIKELY(delimAnchor + 9 <= srcEnd)) {
+                            e._word = uint64(LittleEndian::readLong64(&src[delimAnchor + 1]));
                         }
-
-                        _dictMap[h1 & _hashMask] = uint32(words + 1);
-                        words++;
-                        maxWords = max(maxWords, words);
-
-                        // Dictionary full ? Expand or reset index to end of static dictionary
-                        if (words >= _dictSize) {
-                            if (expandDictionary() == false)
-                                words = _staticDictSize;
+                        else {
+                            kanzi::byte tmp[8] = { kanzi::byte(0) };
+                            memcpy(tmp, &src[delimAnchor + 1], size_t(length));
+                            e._word = uint64(LittleEndian::readLong64(tmp));
                         }
+                    }
+                    else {
+                        e._ptr = &src[delimAnchor + 1];
+                    }
+
+                    e._hash = h1;
+                    e._data = (length << 24) | words;
+
+                    _dictMap[h1 & _hashMask] = uint32(words + 1);
+                    words++;
+                    maxWords = max(maxWords, words);
+
+                    // Dictionary full ? Expand or reset index to end of static dictionary
+                    if (words >= _dictSize) {
+                        if (expandDictionary() == false)
+                            words = _staticDictSize;
                     }
                 }
             }
@@ -1541,6 +1740,10 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         kanzi::byte flipMask = kanzi::byte(0);
 
         if (cur >= TextCodec::MASK_80) {
+            if (elideLitSpace && prevWasLit)
+                wordRun = true;
+
+            prevWasLit = false;
             // Word in dictionary
             int idx;
 
@@ -1578,8 +1781,6 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                 }
             }
             else {
-                const bool rankedEncoding = _bsVersion >= 7;
-
                 if (cur == TextCodec::MASK_80) {
                     // Flip first char case
                     flipMask = TextCodec::MASK_20;
@@ -1593,14 +1794,14 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                 }
 
                 // Read word index
-                // 10xxxxxx => 1 byte
-                // 110xxxxx => 2 bytes
-                // 1111xxxx => 3 bytes
+                // 10xxxxxx => 1 byte (0x81..0xBF)
+                // 11xxxxxx => 2 bytes (0xC0..0xDF in v7, 0xC0..0xF7 in v8)
+                // 1111xxxx => 3 bytes (0xF0..0xFF in v7, 0xF8..0xFF in v8)
                 idx = int(cur) & 0x7F;
                 const bool oneByte = idx < 64;
 
                 if (idx >= 64) {
-                    const bool threeBytes = idx >= 112;
+                    const bool threeBytes = (_bsVersion >= 8) ? (idx >= 120) : (idx >= 112);
 
                     if (threeBytes) {
                         if (KANZI_UNLIKELY(srcEnd - srcIdx < 2)) {
@@ -1608,16 +1809,22 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                             break;
                         }
 
-                        idx = ((idx & 0x0F) << 16) | (int(src[srcIdx]) << 8) | int(src[srcIdx + 1]);
+                        const int threeByteMask = (_bsVersion >= 8) ? 0x07 : 0x0F;
+                        idx = ((idx & threeByteMask) << 16) | (int(src[srcIdx]) << 8) | int(src[srcIdx + 1]);
                         srcIdx += 2;
                     }
                     else {
+                        if (KANZI_UNLIKELY((_bsVersion < 8) && (idx >= 96))) {
+                            res = false;
+                            break;
+                        }
+
                         if (KANZI_UNLIKELY(srcIdx >= srcEnd)) {
                             res = false;
                             break;
                         }
 
-                        idx = ((idx & 0x1F) << 8) | int(src[srcIdx]);
+                        idx = ((idx & twoByteMask) << 8) | int(src[srcIdx]);
                         srcIdx++;
                     }
 
@@ -1625,7 +1832,7 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                         // Add the rank of the shorter forms. This prevents
                         // zero or negative dictionary indexes for malformed
                         // multi-byte encodings such as C0 00 or F0 00 00.
-                        idx += threeBytes ? V7_INDEX_BASE3 : V7_INDEX_BASE2;
+                        idx += threeBytes ? threshold3 : V7_INDEX_THRESHOLD2;
 
                         if (KANZI_UNLIKELY(idx >= maxWords)) {
                             res = false;
@@ -1647,10 +1854,11 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                 idx -= rankedEncoding ? int(oneByte) : 1;
             }
 
-            const int length = (_dictList[idx]._data >> 24) & 0xFF;
+            const DictEntry& entry = _dictList[idx];
+            const int length = (entry._data >> 24) & 0xFF;
 
             // Emit word
-            if (length > 1) {
+            if (KANZI_LIKELY(length > 1)) {
                 // Add space if only delimiter between 2 words (not an escaped delimiter)
                 if (wordRun == true)
                     dst[dstIdx++] = TextCodec::SP;
@@ -1658,29 +1866,52 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
                 // Regular word entry
                 wordRun = true;
                 delimAnchor = srcIdx;
-            }
-            else {
-                if (KANZI_UNLIKELY(length == 0)) {
-                   res = false;
-                   break;
+
+                if (KANZI_LIKELY((length <= 8) && (dstIdx + 8 <= dstEnd))) {
+                    // Emit inline characters directly from entry._word with in-register case flip
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(entry._word ^ uint64(flipMask)));
+                }
+                else if (length <= 8) {
+                    if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
+                        res = false;
+                        break;
+                    }
+
+                    kanzi::byte tmp[8];
+                    LittleEndian::writeLong64(tmp, int64(entry._word ^ uint64(flipMask)));
+                    memcpy(&dst[dstIdx], tmp, size_t(length));
+                }
+                else if (KANZI_LIKELY((dstIdx + 16 <= dstEnd) && (srcIdx + 16 <= srcEnd) && (length <= 16))) {
+                    // Fast inline 16-byte copy: safe because static words have 16-byte
+                    // trailing guard padding and dynamic words lie strictly before src + srcIdx.
+                    const kanzi::byte* wptr = entry._ptr;
+                    const uint64 w0 = uint64(LittleEndian::readLong64(wptr)) ^ uint64(flipMask);
+                    LittleEndian::writeLong64(&dst[dstIdx], int64(w0));
+                    memcpy(&dst[dstIdx + 8], wptr + 8, 8);
+                }
+                else {
+                    if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
+                        res = false;
+                        break;
+                    }
+
+                    memcpy(&dst[dstIdx], entry._ptr, length);
+                    dst[dstIdx] ^= flipMask;
                 }
 
-                // Escape entry
+                dstIdx += length;
+            }
+            else {
+                if (KANZI_UNLIKELY((length == 0) || (dstIdx >= dstEnd))) {
+                    res = false;
+                    break;
+                }
+
+                // Escape entry (1 byte)
                 wordRun = false;
                 delimAnchor = srcIdx - 1;
+                dst[dstIdx++] = kanzi::byte(entry._word) ^ flipMask;
             }
-
-            // Sanity check
-            if (KANZI_UNLIKELY(dstIdx + length > dstEnd)) {
-                res = false;
-                break;
-            }
-
-            memcpy(&dst[dstIdx], _dictList[idx]._ptr, length);
-
-            // Flip case of first character ?
-            dst[dstIdx] ^= flipMask;
-            dstIdx += length;
         }
         else {
             if (cur == TextCodec::ESCAPE_TOKEN1) {
@@ -1705,6 +1936,7 @@ bool TextCodec2::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             }
 
             wordRun = false;
+            prevWasLit = false;
             delimAnchor = srcIdx - 1;
         }
     }

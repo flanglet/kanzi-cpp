@@ -26,7 +26,15 @@ namespace kanzi {
 
    class DictEntry FINAL {
    public:
-       const byte* _ptr; // text data
+       // Small-string optimization (SSO): in forward() and for words with length > 8
+       // in inverse(), _ptr points to the word bytes in the buffer or static dictionary.
+       // For words with length <= 8 in inverse(), _word stores the actual 1..8 characters
+       // inline (little-endian: byte 0 is the first char) to avoid dereferencing _ptr
+       // on every lookup.
+       union {
+           const byte* _ptr;
+           uint64 _word;
+       };
        uint _hash; // full word hash
        int _data; // packed word length (8 MSB) + index in dictionary (24 LSB)
    
@@ -77,12 +85,13 @@ namespace kanzi {
    private:
        uint32* _dictMap; // Dictionary index + 1; zero denotes an empty slot
        DictEntry* _dictList;
-       byte _escapes[2];
+       byte _escapes[6];
        int _staticDictSize;
        int _dictSize;
        int _dictCapacity;
        int _logHashSize;
        int _hashMask;
+       int _bsVersion;
        bool _isCRLF; // EOL = CR + LF
        Context* _pCtx;
 
@@ -90,7 +99,7 @@ namespace kanzi {
 
        void reset(int count);
 
-       static int emitWordIndex(byte dst[], int val);
+       int emitWordIndex(byte dst[], int val, int mask) const;
 
        int emitSymbols(const byte src[], byte dst[], const int srcEnd, const int dstEnd) const;
    };
@@ -132,7 +141,7 @@ namespace kanzi {
 
        void reset(int count);
 
-       static int emitWordIndex(byte dst[], int val);
+       static int emitWordIndex(byte dst[], int val, int threshold3);
 
        int emitSymbols(const byte src[], byte dst[], const int srcEnd, const int dstEnd) const;
    };
@@ -195,7 +204,7 @@ namespace kanzi {
        static const int LOG_HASHES_SIZE;
        static const byte MASK_NOT_TEXT;
        static const byte MASK_CRLF;
-       static const byte MASK_XML_HTML;
+       static const byte MASK_ELIDE_LIT_SPACE;
        static const byte MASK_TEXT_CODEC;
        static const byte MASK_DT;
        static const int MASK_LENGTH;
