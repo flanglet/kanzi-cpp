@@ -95,7 +95,7 @@ static int wireFixture(int distance, int repeatLength, int minMatch)
     const int prefix = distance + 48;
     vector<kanzi::byte> packed(5, kanzi::byte(0));
     vector<kanzi::byte> expected;
-    packed.push_back(kanzi::byte(0x3F));
+    packed.push_back(kanzi::byte(0x2F));
     appendLength(packed, prefix - 48);
     uint32 random = 0x51327468;
 
@@ -109,7 +109,7 @@ static int wireFixture(int distance, int repeatLength, int minMatch)
     packed.push_back(kanzi::byte(0x40)); // Minimum length, distance 8, one byte.
     packed.push_back(kanzi::byte(0));
     const int extra = repeatLength - minMatch;
-    packed.push_back(kanzi::byte((extra < 15) ? extra : 15));
+    packed.push_back(kanzi::byte(0x30 | ((extra < 15) ? extra : 15)));
 
     if (extra >= 15)
         appendLength(packed, extra - 15);
@@ -127,7 +127,7 @@ static int wireFixture(int distance, int repeatLength, int minMatch)
     for (int i = 0; i < minMatch; i++)
         expected.push_back(expected[int(expected.size()) - distance]);
 
-    packed.push_back(kanzi::byte(0x21)); // Final 18 literals.
+    packed.push_back(kanzi::byte(0x11)); // Final 18 literals.
 
     for (int i = 0; i < 18; i++) {
         const kanzi::byte b = kanzi::byte(80 + i);
@@ -169,7 +169,7 @@ static int wireFixture(int distance, int repeatLength, int minMatch)
     packed[4] = kanzi::byte(0x20);
     CHECK(!codec.inverse(input, output, count), "reserved header bits accepted");
     packed[4] = kanzi::byte(((minMatch - 2) << 1) | distanceFlag);
-    packed[firstMatch] = kanzi::byte(0); // Repeat without a prior match.
+    packed[firstMatch] = kanzi::byte(0x30); // Repeat without a prior match.
     CHECK(!codec.inverse(input, output, count), "initial repeat accepted");
     packed[firstMatch] = kanzi::byte(0x40);
     return 0;
@@ -244,7 +244,7 @@ int TestLZF_main()
 
         for (int i = 0; i < packets; i++) {
             const int length = 1 + int(nextRandom(random) % 47);
-            packed.push_back(kanzi::byte(length + 15));
+            packed.push_back(kanzi::byte(length - 1));
 
             for (int j = 0; j < length; j++)
                 packed.push_back(kanzi::byte(nextRandom(random)));
@@ -254,7 +254,7 @@ int TestLZF_main()
 
         // A repeat match before any explicit match must fail after the
         // decoder has processed the randomized literal packets.
-        packed.push_back(kanzi::byte(0));
+        packed.push_back(kanzi::byte(0x30));
 
         for (int i = 0; i < 18; i++)
             packed.push_back(kanzi::byte(nextRandom(random)));

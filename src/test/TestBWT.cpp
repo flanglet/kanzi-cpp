@@ -192,7 +192,7 @@ int testBWTSpeed(bool isBWT, int iter, bool isSmallSize)
         Transform<kanzi::byte>* tf = nullptr;
         Transform<kanzi::byte>* ti = nullptr;
         const int chunks = BWT::getBWTChunks(size);
-        int pi[8];
+        int pi[16];
 
         for (int ii = 0; ii < iter; ii++) {
             if (isBWT) {

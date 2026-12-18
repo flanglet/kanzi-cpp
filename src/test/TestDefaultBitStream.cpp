@@ -545,6 +545,29 @@ int testSeek(const string& name)
 
     remove(name.c_str());
 
+    // Seeking writes a padded byte, but only the caller's bits count.
+    stringbuf seekBuffer;
+    ostream seekOutput(&seekBuffer);
+    DefaultOutputBitStream seekStream(seekOutput, 1024);
+    uint64 expectedBits = 0;
+
+    for (uint bits = 1; bits < 8; bits++) {
+        seekStream.writeBits(uint64(1), bits);
+        expectedBits += bits;
+
+        if (!seekStream.seek(8 * bits) || (seekStream.written() != expectedBits)) {
+            cout << "Incorrect bit count after unaligned seek" << endl;
+            return 1;
+        }
+    }
+
+    seekStream.close();
+
+    if ((seekStream.written() != expectedBits) || (seekBuffer.str().size() != 7)) {
+        cout << "Incorrect size after closing seek stream" << endl;
+        return 1;
+    }
+
     cout << endl;
     cout << "Test InputBitStream" << endl;
 
@@ -763,6 +786,97 @@ int testOutputErrorState()
 }
 
 
+int testBitStreamBufferBoundary()
+{
+    cout << "Correctness Test - readBits across internal buffer tail" << endl;
+    const uint bufSize = 1024;
+    const uint totalBytes = bufSize * 2 + 512;
+    string payload(totalBytes, '\0');
+
+    for (uint i = 0; i < totalBytes; i++)
+        payload[i] = char((i * 131 + 17) & 0xFF);
+
+    kanzi::byte tmp[bufSize];
+
+    for (uint bitOffset = 0; bitOffset < 8; bitOffset++) {
+        for (uint tailRem = 1; tailRem <= 7; tailRem++) {
+            stringbuf sb(payload);
+            iostream ios(&sb);
+            DefaultInputBitStream ibs(ios, bufSize);
+
+            uint bitPos = 0;
+
+            if (bitOffset > 0) {
+                const uint64 got = ibs.readBits(bitOffset);
+                const uint64 exp = uint64(uint8(payload[0])) >> (8 - bitOffset);
+
+                if (got != exp) {
+                    cout << "Bit offset mismatch: bitOffset=" << bitOffset << " tailRem=" << tailRem << endl;
+                    return 1;
+                }
+
+                bitPos += bitOffset;
+            }
+
+            // Advance via array read so _position lands at bufSize - tailRem
+            const uint arrBytes = bufSize - tailRem - (bitOffset > 0 ? 1 : 0);
+            ibs.readBits(tmp, arrBytes * 8);
+
+            for (uint i = 0; i < arrBytes; i++) {
+                const uint bIdx = bitPos >> 3;
+                const uint shift = bitPos & 7;
+                uint8 expByte = uint8(payload[bIdx]);
+
+                if (shift != 0)
+                    expByte = uint8((uint(uint8(payload[bIdx])) << shift) | (uint(uint8(payload[bIdx + 1])) >> (8 - shift)));
+
+                if (uint8(tmp[i]) != expByte) {
+                    cout << "Array read mismatch at byte " << i << " (bitOffset=" << bitOffset
+                         << ", tailRem=" << tailRem << ")" << endl;
+                    return 2;
+                }
+
+                bitPos += 8;
+            }
+
+            // Read 64, 64, and 32 bits directly across the buffer boundary
+            const uint widths[3] = { 64, 64, 32 };
+
+            for (int w = 0; w < 3; w++) {
+                const uint count = widths[w];
+                const uint64 got = ibs.readBits(count);
+                uint64 exp = 0;
+
+                for (uint b = 0; b < count; b++) {
+                    const uint p = bitPos + b;
+                    const uint64 bit = (uint64(uint8(payload[p >> 3])) >> (7 - (p & 7))) & 1;
+                    exp = (exp << 1) | bit;
+                }
+
+                if (got != exp) {
+                    cout << "Boundary readBits(" << count << ") mismatch (bitOffset=" << bitOffset
+                         << ", tailRem=" << tailRem << "): got " << got << ", expected " << exp << endl;
+                    return 3;
+                }
+
+                bitPos += count;
+            }
+
+            if (ibs.read() != uint64(bitPos)) {
+                cout << "Bit count mismatch (bitOffset=" << bitOffset << ", tailRem=" << tailRem
+                     << "): got " << ibs.read() << ", expected " << bitPos << endl;
+                return 4;
+            }
+
+            ibs.close();
+        }
+    }
+
+    cout << "Success" << endl;
+    return 0;
+}
+
+
 #ifdef __GNUG__
 int main(int argc, const char* argv[])
 #else
@@ -797,6 +911,7 @@ int TestDefaultBitStream_main(int argc, const char* argv[])
        res |= testBitStreamCorrectnessAligned2();
        res |= testBitStreamCorrectnessMisaligned1();
        res |= testBitStreamCorrectnessMisaligned2();
+       res |= testBitStreamBufferBoundary();
        res |= testHasMoreToRead();
        res |= testInputErrorState();
        res |= testOutputErrorState();

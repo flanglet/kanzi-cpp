@@ -609,17 +609,22 @@ static void test_large_multi_block(void)
     free(data);
 }
 
-// Headerless mode
+// Headerless mode (v8 current writer + saved v7 backward compatibility)
 static void test_headerless(void)
 {
     printf("TEST: headerless\n");
 
-    const char* input = "HEADERLESS MODE IS ACTIVE";
+    const char* chunk = "HEADERLESS MODE IS ACTIVE - LZ/ANS0 STREAM TEST. ";
+    const size_t chunkLen = strlen(chunk);
+    const size_t repeats = 16;
+    const size_t inSize = chunkLen * repeats;
+    unsigned char input[1024];
+    ASSERT(inSize <= sizeof(input), "input buffer too small");
 
-    const char* f_name = "tmp_hl_input.bin";
-    write_file(f_name, (const unsigned char*)input, strlen(input));
+    for (size_t i = 0; i < repeats; i++)
+        memcpy(input + i * chunkLen, chunk, chunkLen);
 
-    // Compress with headerless = 1
+    // 1. Current writer (bsVersion 8) round trip
     const char* fcomp_name = "tmp_hl_comp.bin";
     FILE* fcomp = fopen(fcomp_name, "wb");
     ASSERT(fcomp, "failed to open file for writing");
@@ -637,16 +642,15 @@ static void test_headerless(void)
     struct cContext* cctx = NULL;
     ASSERT(initCompressor(&cparams, fcomp, &cctx) == 0, "failed to init compressor");
 
-    size_t inSize  = strlen(input);
     size_t outSize = 0;
-    ASSERT(compress(cctx, (const unsigned char*)input, inSize, &outSize) == 0, "failed to compress data");
+    ASSERT(compress(cctx, input, inSize, &outSize) == 0, "failed to compress data");
 
     size_t flushed = 0;
     ASSERT(disposeCompressor(&cctx, &flushed) == 0, "failed to dispose compressor");
 
     fclose(fcomp);
 
-    // Decompress with headerless = 1
+    // Decompress current v8 headerless stream with bsVersion = 8
     FILE* fdec = fopen(fcomp_name, "rb");
     ASSERT(fdec, "failed to open file for reading");
 
@@ -660,26 +664,59 @@ static void test_headerless(void)
     strcpy(dparams.transform, "LZ");
     strcpy(dparams.entropy,   "ANS0");
     dparams.blockSize     = 1 << 15;
-    dparams.originalSize  = strlen(input);
+    dparams.originalSize  = inSize;
     dparams.checksum      = 0;
-    dparams.bsVersion     = 7;
+    dparams.bsVersion     = 8;
 
     struct dContext* dctx = NULL;
     ASSERT(initDecompressor(&dparams, fdec, &dctx) == 0, "failed to init decompressor");
 
-    unsigned char outbuf[256];
+    unsigned char outbuf[1024];
     size_t inBytes  = 0;
     size_t outBytes = sizeof(outbuf);
 
-    ASSERT(decompress(dctx, outbuf, &inBytes, &outBytes) == 0, "failed to decompress data");
-    ASSERT(outBytes == strlen(input), "failed to decompress data: wrong data size");
-    ASSERT(memcmp(outbuf, input, strlen(input)) == 0, "failed to decompress data: data differ from original");
+    ASSERT(decompress(dctx, outbuf, &inBytes, &outBytes) == 0, "failed to decompress v8 data");
+    ASSERT(outBytes == inSize, "failed to decompress v8 data: wrong data size");
+    ASSERT(memcmp(outbuf, input, inSize) == 0, "failed to decompress v8 data: data differ from original");
 
     disposeDecompressor(&dctx);
     fclose(fdec);
-
-    remove(f_name);
     remove(fcomp_name);
+
+    // 2. Saved bsVersion 7 headerless stream (LZ + ANS0) for backward compatibility
+    static const unsigned char v7_stream[] = {
+        0x3D, 0xE1, 0x2E, 0xB7, 0x26, 0xAA, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x54, 0x90, 0x8A, 0x82, 0x88, 0x8A,
+        0xA4, 0x98, 0x8A, 0xA6, 0xA6, 0x40, 0x9A, 0x9E, 0x88, 0x8A, 0x40, 0x92,
+        0xA6, 0x40, 0x82, 0x86, 0xA8, 0x92, 0xAC, 0x8A, 0x40, 0x5A, 0x40, 0x98,
+        0xB4, 0x5E, 0x82, 0x9C, 0xA6, 0x60, 0x40, 0xA6, 0xA8, 0xA4, 0x8A, 0x82,
+        0x9A, 0x40, 0xA8, 0x8A, 0xA6, 0xA8, 0x5C, 0x40, 0x1C, 0x98, 0xB4, 0x5E,
+        0x82, 0x9C, 0xA6, 0x60, 0x40, 0xA6, 0xA8, 0xA4, 0x8A, 0x82, 0x9A, 0x40,
+        0xA8, 0x8A, 0xA6, 0xA8, 0x5C, 0x41, 0xDF, 0xC0, 0x61, 0xFC, 0x03, 0x82,
+        0x00
+    };
+
+    const char* fv7_name = "tmp_hl_v7.bin";
+    write_file(fv7_name, v7_stream, sizeof(v7_stream));
+
+    FILE* fv7 = fopen(fv7_name, "rb");
+    ASSERT(fv7, "failed to open v7 file for reading");
+
+    dparams.bsVersion = 7;
+    dctx = NULL;
+    ASSERT(initDecompressor(&dparams, fv7, &dctx) == 0, "failed to init v7 decompressor");
+
+    memset(outbuf, 0, sizeof(outbuf));
+    inBytes  = 0;
+    outBytes = sizeof(outbuf);
+
+    ASSERT(decompress(dctx, outbuf, &inBytes, &outBytes) == 0, "failed to decompress v7 data");
+    ASSERT(outBytes == inSize, "failed to decompress v7 data: wrong data size");
+    ASSERT(memcmp(outbuf, input, inSize) == 0, "failed to decompress v7 data: data differ from original");
+
+    disposeDecompressor(&dctx);
+    fclose(fv7);
+    remove(fv7_name);
 }
 
 int main(void)

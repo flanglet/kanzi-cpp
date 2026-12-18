@@ -24,6 +24,7 @@ limitations under the License.
 #include "../transform/BWT.hpp"
 #include "../transform/BWTS.hpp"
 #include "../transform/EXECodec.hpp"
+#include "../transform/FRZRLT.hpp"
 #include "../transform/FSDCodec.hpp"
 #include "../transform/LZCodec.hpp"
 #include "../transform/NullTransform.hpp"
@@ -39,7 +40,7 @@ limitations under the License.
 using namespace std;
 using namespace kanzi;
 
-static const int BS_VERSION = 7;
+static const int BS_VERSION = 8;
 
 static void writeInt16LE(kanzi::byte buf[], int value)
 {
@@ -376,8 +377,172 @@ static int testTextCodecSelfDescribing()
         }
     }
 
+    // Verify TextCodec2 v8 expanded 2-byte index range (0xC0..0xEF, indices 8255..12350)
+    // vs v7 (where 0xE0..0xEF is rejected and indices >= 8255 use 3 bytes).
+    {
+        string vocab;
+        vocab.reserve(1024 * 128);
+
+        // Generate > 18,000 unique 5-letter lowercase words so that even with
+        // hash collisions in the 8192/16384-slot map, dynamic dictionary indices
+        // cross 8255..11000, then repeat them so TextCodec2 emits word indices
+        // in the 0xE0..0xEF 2-byte range under bsVersion 8.
+        for (int pass = 0; pass < 2; pass++) {
+            for (int w = 0; w < 18000; w++) {
+                char word[8];
+                int n = w;
+                for (int k = 0; k < 5; k++) {
+                    word[k] = char('a' + (n % 26));
+                    n /= 26;
+                }
+                word[5] = ((w & 7) == 7) ? '.' : ',';
+                word[6] = ((w & 15) == 15) ? '\n' : ' ';
+                word[7] = '\0';
+                vocab += word;
+            }
+        }
+
+        const int len = int(vocab.size());
+        vector<kanzi::byte> src(len);
+        memcpy(&src[0], vocab.data(), size_t(len));
+
+        Context ctx7, ctx8;
+        ctx7.putInt("textcodec", 2);
+        ctx7.putInt("bsVersion", 7);
+        ctx7.putInt("blockSize", 4 * 1024 * 1024);
+        ctx8.putInt("textcodec", 2);
+        ctx8.putInt("bsVersion", 8);
+        ctx8.putInt("blockSize", 4 * 1024 * 1024);
+
+        TextCodec enc7(ctx7), enc8(ctx8);
+        vector<kanzi::byte> out7(len, kanzi::byte(0)), out8(len, kanzi::byte(0));
+        SliceArray<kanzi::byte> in7(&src[0], len, 0), dst7(&out7[0], len, 0);
+        SliceArray<kanzi::byte> in8(&src[0], len, 0), dst8(&out8[0], len, 0);
+
+        if (!enc7.forward(in7, dst7, len) || !enc8.forward(in8, dst8, len)) {
+            cout << "TextCodec2 v7/v8 large-vocabulary forward failed" << endl;
+            return 1;
+        }
+
+        // v8 encodes ranks 8255..12350 in 2 bytes instead of 3, so dst8._index must be smaller.
+        if (dst8._index >= dst7._index) {
+            cout << "TextCodec2 v8 did not use 2-byte 0xE0..0xEF range (" << dst8._index << " vs " << dst7._index << ")" << endl;
+            return 1;
+        }
+
+        vector<kanzi::byte> dec7(len, kanzi::byte(0)), dec8(len, kanzi::byte(0));
+        SliceArray<kanzi::byte> e7(&out7[0], dst7._index, 0), r7(&dec7[0], len, 0);
+        SliceArray<kanzi::byte> e8(&out8[0], dst8._index, 0), r8(&dec8[0], len, 0);
+
+        if (!enc7.inverse(e7, r7, dst7._index) || (r7._index != len) || (memcmp(&dec7[0], &src[0], size_t(len)) != 0)) {
+            cout << "TextCodec2 v7 large-vocabulary round-trip failed" << endl;
+            return 1;
+        }
+
+        if (!enc8.inverse(e8, r8, dst8._index) || (r8._index != len) || (memcmp(&dec8[0], &src[0], size_t(len)) != 0)) {
+            cout << "TextCodec2 v8 large-vocabulary round-trip failed" << endl;
+            return 1;
+        }
+
+        // A v7 decoder must reject a stream containing 0xE0..0xEF 2-byte word indices.
+        SliceArray<kanzi::byte> e8As7(&out8[0], dst8._index, 0), r8As7(&dec7[0], len, 0);
+
+        if (enc7.inverse(e8As7, r8As7, dst8._index) != false) {
+            cout << "TextCodec2 v7 decoder should reject 0xE0..0xEF word index byte" << endl;
+            return 1;
+        }
+    }
+
+    // Verify TextCodec1 v7 and v8 round-trips across 1-byte, 2-byte, and 3-byte
+    // word indices (both exact-case and flipped-case) and all 6 literal escape bytes.
+    {
+        string vocab;
+        vocab.reserve(1024 * 256);
+
+        // Include literal escape tokens (0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F)
+        // interspersed with common words and > 20,000 unique words in both cases.
+        const char escChars[6] = { '\x0E', '\x0F', '\x1C', '\x1D', '\x1E', '\x1F' };
+
+        for (int pass = 0; pass < 2; pass++) {
+            for (int w = 0; w < 22000; w++) {
+                char word[8];
+                int n = w;
+                for (int k = 0; k < 5; k++) {
+                    word[k] = char('a' + (n % 26));
+                    n /= 26;
+                }
+                if ((pass == 1) && ((w & 1) != 0))
+                    word[0] = char(word[0] - ('a' - 'A'));
+
+                word[5] = ((w & 31) == 0) ? escChars[(w >> 5) % 6] : ',';
+                word[6] = ((w & 15) == 15) ? '\n' : ' ';
+                word[7] = '\0';
+                vocab += word;
+            }
+        }
+
+        const int len = int(vocab.size());
+        vector<kanzi::byte> src(len);
+        memcpy(&src[0], vocab.data(), size_t(len));
+
+        for (int ver = 7; ver <= 8; ver++) {
+            Context ctx;
+            ctx.putInt("textcodec", 1);
+            ctx.putInt("bsVersion", ver);
+            ctx.putInt("blockSize", 4 * 1024 * 1024);
+
+            TextCodec codec(ctx);
+            vector<kanzi::byte> out(codec.getMaxEncodedLength(len), kanzi::byte(0));
+            SliceArray<kanzi::byte> in(&src[0], len, 0), dst(&out[0], int(out.size()), 0);
+
+            if (!codec.forward(in, dst, len)) {
+                cout << "TextCodec1 v" << ver << " large-vocabulary forward failed" << endl;
+                return 1;
+            }
+
+            vector<kanzi::byte> dec(len, kanzi::byte(0));
+            SliceArray<kanzi::byte> enc(&out[0], dst._index, 0), rev(&dec[0], len, 0);
+
+            if (!codec.inverse(enc, rev, dst._index) || (rev._index != len) || (memcmp(&dec[0], &src[0], size_t(len)) != 0)) {
+                cout << "TextCodec1 v" << ver << " large-vocabulary round-trip failed" << endl;
+                return 1;
+            }
+        }
+    }
+
     cout << "Identical" << endl;
     return 0;
+}
+
+// Preserve the fixture's slice offsets and expose in-range writes to its own assertions.
+static bool malformedTransformRejected(Transform<kanzi::byte>& codec, SliceArray<kanzi::byte>& input,
+                                       SliceArray<kanzi::byte>& output, int count)
+{
+    const int guard = 32;
+    const int start = output._index;
+    const int end = output._length;
+    const vector<kanzi::byte> source(input._array, input._array + input._length);
+    vector<kanzi::byte> buffer(end + 2 * guard, kanzi::byte(0xA5));
+    kanzi::byte* dst = &buffer[guard];
+    memcpy(dst + start, output._array + start, size_t(end - start));
+    SliceArray<kanzi::byte> view(dst, end, start);
+    const bool accepted = codec.inverse(input, view, count);
+    output._index = view._index;
+    memcpy(output._array + start, dst + start, size_t(end - start));
+
+    if (memcmp(input._array, &source[0], source.size()) != 0) {
+        cout << "Inverse transform modified its input" << endl;
+        return false;
+    }
+
+    for (int i = -guard; i < end + guard; i++) {
+        if (((i < start) || (i >= end)) && (dst[i] != kanzi::byte(0xA5))) {
+            cout << "Inverse transform modified output guard at index " << i << endl;
+            return false;
+        }
+    }
+
+    return !accepted;
 }
 
 static int testZRLTMalformed()
@@ -414,7 +579,7 @@ static int testZRLTMalformed()
         SliceArray<kanzi::byte> input(encoded, 2, 0);
         SliceArray<kanzi::byte> output(decoded, 4, 3);
 
-        if (codec.inverse(input, output, 2) != false) {
+        if (malformedTransformRejected(codec, input, output, 2) == false) {
             cout << "Oversized offset decode should fail" << endl;
             return 1;
         }
@@ -431,7 +596,7 @@ static int testZRLTMalformed()
         SliceArray<kanzi::byte> input(encoded, 1, 0);
         SliceArray<kanzi::byte> output(decoded, 1, 0);
 
-        if (codec.inverse(input, output, 2) != false) {
+        if (malformedTransformRejected(codec, input, output, 2) == false) {
             cout << "Oversized encoded length should fail" << endl;
             return 1;
         }
@@ -443,7 +608,7 @@ static int testZRLTMalformed()
         SliceArray<kanzi::byte> input(encoded, 1, 0);
         SliceArray<kanzi::byte> output(decoded, 1, 0);
 
-        if (codec.inverse(input, output, 1) != false) {
+        if (malformedTransformRejected(codec, input, output, 1) == false) {
             cout << "Truncated escape should fail" << endl;
             return 1;
         }
@@ -460,7 +625,7 @@ static int testZRLTMalformed()
         SliceArray<kanzi::byte> input(encoded, 1, 0);
         SliceArray<kanzi::byte> output(decoded, 0, 0);
 
-        if (codec.inverse(input, output, 1) != false) {
+        if (malformedTransformRejected(codec, input, output, 1) == false) {
             cout << "Oversized zero run should fail" << endl;
             return 1;
         }
@@ -509,6 +674,123 @@ static int testZRLTMalformed()
     return 0;
 }
 
+static int testFRZRLTMalformed()
+{
+    cout << endl
+         << "Malformed FRZRLT" << endl;
+    Context ctx;
+    ctx.putInt("bsVersion", BS_VERSION);
+    FRZRLT codec(ctx);
+
+    {
+        kanzi::byte encoded[1] = { kanzi::byte(2) };
+        kanzi::byte decoded[5];
+        memset(decoded, 0x7E, sizeof(decoded));
+        SliceArray<kanzi::byte> input(encoded, 1, 0);
+        SliceArray<kanzi::byte> output(decoded, 4, 3);
+
+        if (codec.inverse(input, output, 1) == false) {
+            cout << "Valid offset FRZRLT decode failed" << endl;
+            return 1;
+        }
+
+        if ((output._index != 4) || (decoded[3] != kanzi::byte(1)) ||
+            (decoded[4] != kanzi::byte(0x7E))) {
+            cout << "Valid offset FRZRLT decode corrupted output" << endl;
+            return 1;
+        }
+    }
+
+    {
+        kanzi::byte encoded[2] = { kanzi::byte(2), kanzi::byte(2) };
+        kanzi::byte decoded[5];
+        memset(decoded, 0x7E, sizeof(decoded));
+        SliceArray<kanzi::byte> input(encoded, 2, 0);
+        SliceArray<kanzi::byte> output(decoded, 4, 3);
+
+        if (malformedTransformRejected(codec, input, output, 2) == false) {
+            cout << "Oversized offset FRZRLT decode should fail" << endl;
+            return 1;
+        }
+
+        if (decoded[4] != kanzi::byte(0x7E)) {
+            cout << "Oversized offset FRZRLT decode wrote past logical output" << endl;
+            return 1;
+        }
+    }
+
+    {
+        kanzi::byte encoded[1] = { kanzi::byte(0xFF) };
+        kanzi::byte decoded[1] = { kanzi::byte(0x7E) };
+        SliceArray<kanzi::byte> input(encoded, 1, 0);
+        SliceArray<kanzi::byte> output(decoded, 1, 0);
+
+        if (malformedTransformRejected(codec, input, output, 1) == false) {
+            cout << "Truncated escape FRZRLT should fail" << endl;
+            return 1;
+        }
+
+        if (decoded[0] != kanzi::byte(0x7E)) {
+            cout << "Truncated escape FRZRLT wrote output" << endl;
+            return 1;
+        }
+    }
+
+    {
+        kanzi::byte encoded[2] = { kanzi::byte(0xFF), kanzi::byte(2) };
+        kanzi::byte decoded[1] = { kanzi::byte(0x7E) };
+        SliceArray<kanzi::byte> input(encoded, 2, 0);
+        SliceArray<kanzi::byte> output(decoded, 1, 0);
+
+        if (malformedTransformRejected(codec, input, output, 2) == false) {
+            cout << "Out-of-range escape FRZRLT should fail" << endl;
+            return 1;
+        }
+
+        if (decoded[0] != kanzi::byte(0x7E)) {
+            cout << "Out-of-range escape FRZRLT wrote output" << endl;
+            return 1;
+        }
+    }
+
+    {
+        kanzi::byte encoded[1] = { kanzi::byte(0) };
+        kanzi::byte decoded[1] = { kanzi::byte(0x7E) };
+        SliceArray<kanzi::byte> input(encoded, 1, 0);
+        SliceArray<kanzi::byte> output(decoded, 0, 0);
+
+        if (malformedTransformRejected(codec, input, output, 1) == false) {
+            cout << "Oversized zero run FRZRLT should fail" << endl;
+            return 1;
+        }
+
+        if (decoded[0] != kanzi::byte(0x7E)) {
+            cout << "Oversized zero run FRZRLT wrote output" << endl;
+            return 1;
+        }
+    }
+
+    {
+        kanzi::byte src[1] = { kanzi::byte(0xFE) };
+        kanzi::byte encoded[2] = { kanzi::byte(0x7E), kanzi::byte(0x7E) };
+        SliceArray<kanzi::byte> input(src, 1, 0);
+        SliceArray<kanzi::byte> output(encoded, 1, 0);
+
+        if (codec.forward(input, output, 1) != false) {
+            cout << "Short escaped FRZRLT forward should fail" << endl;
+            return 1;
+        }
+
+        if ((output._index != 0) || (encoded[1] != kanzi::byte(0x7E))) {
+            cout << "Short escaped FRZRLT forward wrote past logical output" << endl;
+            return 1;
+        }
+    }
+
+    cout << "Malformed FRZRLT tests passed" << endl;
+    return 0;
+}
+
 static int testSRTMalformed()
 {
     cout << endl
@@ -530,7 +812,7 @@ static int testSRTMalformed()
     SliceArray<kanzi::byte> input(&encoded[0], int(encoded.size()), 0);
     SliceArray<kanzi::byte> output(&decoded[0], int(decoded.size()), 0);
 
-    if (codec.inverse(input, output, int(encoded.size())) != false) {
+    if (malformedTransformRejected(codec, input, output, int(encoded.size())) == false) {
         cout << "Inconsistent frequency table should fail" << endl;
         return 1;
     }
@@ -545,6 +827,29 @@ static int testSRTMalformed()
     if ((input._index != 0) || (output._index != 0)) {
         cout << "Malformed SRT input moved slice indexes" << endl;
         return 1;
+    }
+
+    // Valid single-symbol block with one byte too little remaining output space.
+    fill(encoded.begin(), encoded.end(), kanzi::byte(0));
+    encoded[0] = kanzi::byte(0x80); // frequency[0] = 1024
+    encoded[1] = kanzi::byte(0x08);
+    output._index = 1;
+
+    if (malformedTransformRejected(codec, input, output, int(encoded.size())) == false) {
+        cout << "SRT should reject insufficient output space" << endl;
+        return 1;
+    }
+
+    if ((input._index != 0) || (output._index != 1)) {
+        cout << "Insufficient SRT output space moved slice indexes" << endl;
+        return 1;
+    }
+
+    for (size_t i = 0; i < decoded.size(); i++) {
+        if (decoded[i] != kanzi::byte(0x7E)) {
+            cout << "Insufficient SRT output space modified the destination" << endl;
+            return 1;
+        }
     }
 
     cout << "Malformed SRT tests passed" << endl;
@@ -569,7 +874,7 @@ static int testROLZXMalformed()
     SliceArray<kanzi::byte> input(encoded, int(sizeof(encoded)), 0);
     SliceArray<kanzi::byte> output(decoded, int(sizeof(decoded)), 0);
 
-    if (codec.inverse(input, output, int(sizeof(encoded))) != false) {
+    if (malformedTransformRejected(codec, input, output, int(sizeof(encoded))) == false) {
         cout << "Truncated ROLZX stream should fail" << endl;
         return 1;
     }
@@ -902,7 +1207,7 @@ static int testLZPMalformed()
             SliceArray<kanzi::byte> input(encoded, encodedLen, 0);
             SliceArray<kanzi::byte> output(decoded, int(sizeof(decoded)), 0);
 
-            if (codec.inverse(input, output, encodedLen) != false) {
+            if (malformedTransformRejected(codec, input, output, encodedLen) == false) {
                 cout << "Truncated LZP token should fail for bsVersion " << version << endl;
                 return 1;
             }
@@ -922,7 +1227,7 @@ static int testLZPMalformed()
             SliceArray<kanzi::byte> input(encoded, 4, 0);
             SliceArray<kanzi::byte> output(decoded, int(sizeof(decoded)), 0);
 
-            if (codec.inverse(input, output, 4) != false) {
+            if (malformedTransformRejected(codec, input, output, 4) == false) {
                 cout << "Short LZP output should fail for bsVersion " << version << endl;
                 return 1;
             }
@@ -946,7 +1251,7 @@ static int testLZPMalformed()
             SliceArray<kanzi::byte> input(encoded, 5, 0);
             SliceArray<kanzi::byte> output(decoded, int(sizeof(decoded)), 0);
 
-            if (codec.inverse(input, output, 5) != false) {
+            if (malformedTransformRejected(codec, input, output, 5) == false) {
                 cout << "LZP literal output overflow should fail for bsVersion " << version << endl;
                 return 1;
             }
@@ -988,7 +1293,7 @@ static int testUTFMalformed()
     SliceArray<kanzi::byte> output(decoded, 5, 0);
     UTFCodec codec;
 
-    if (codec.inverse(input, output, 16) != false) {
+    if (malformedTransformRejected(codec, input, output, 16) == false) {
         cout << "UTF output overflow should fail" << endl;
         return 1;
     }
@@ -1001,6 +1306,184 @@ static int testUTFMalformed()
     }
 
     cout << "Malformed UTF tests passed" << endl;
+    return 0;
+}
+
+static int testUTFCornerCases()
+{
+    cout << endl
+         << "UTF corner cases" << endl;
+
+    // 1. Exact destination capacity (dstCap == origCount) for n <= 128 and n > 128 across all adjust values.
+    const int counts[2] = { 1024, 4096 };
+    const int uniq[2] = { 20, 220 };
+
+    for (int mode = 0; mode < 2; mode++) {
+        for (int delta = 0; delta < 4; delta++) {
+            const int origLen = counts[mode] + delta;
+            vector<kanzi::byte> orig(size_t(origLen), kanzi::byte('A'));
+            int pos = 0;
+            int idx = 0;
+
+            while (pos + 3 <= origLen - 16) {
+                const uint32 cp = uint32(0x4E00 + (idx % uniq[mode]));
+                orig[size_t(pos++)] = kanzi::byte(0xE0 | (cp >> 12));
+                orig[size_t(pos++)] = kanzi::byte(0x80 | ((cp >> 6) & 0x3F));
+                orig[size_t(pos++)] = kanzi::byte(0x80 | (cp & 0x3F));
+                idx++;
+            }
+
+            UTFCodec enc;
+            vector<kanzi::byte> comp(size_t(enc.getMaxEncodedLength(origLen)));
+            SliceArray<kanzi::byte> inSlice(&orig[0], origLen, 0);
+            SliceArray<kanzi::byte> compSlice(&comp[0], int(comp.size()), 0);
+
+            if (enc.forward(inSlice, compSlice, origLen) == false) {
+                cout << "UTF exact-capacity setup forward failed (mode=" << mode << ", delta=" << delta << ")" << endl;
+                return 1;
+            }
+
+            const int compLen = compSlice._index;
+            vector<kanzi::byte> decoded(size_t(origLen + 8), kanzi::byte(0x5A));
+            SliceArray<kanzi::byte> decIn(&comp[0], compLen, 0);
+            SliceArray<kanzi::byte> decOut(&decoded[0], origLen, 0);
+            UTFCodec dec;
+
+            if (dec.inverse(decIn, decOut, compLen) == false) {
+                cout << "UTF inverse failed on exact-capacity output (mode=" << mode << ", delta=" << delta << ")" << endl;
+                return 1;
+            }
+
+            if ((decOut._index != origLen) || (memcmp(&decoded[0], &orig[0], size_t(origLen)) != 0)) {
+                cout << "UTF exact-capacity roundtrip mismatch (mode=" << mode << ", delta=" << delta << ")" << endl;
+                return 1;
+            }
+
+            for (int k = origLen; k < origLen + 8; k++) {
+                if (decoded[size_t(k)] != kanzi::byte(0x5A)) {
+                    cout << "UTF exact-capacity inverse wrote past dstCap" << endl;
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 2. Large dictionary case (3*n + 2-byte aliases): must not overflow getMaxEncodedLength().
+    {
+        const int srcLen = 100000;
+        vector<kanzi::byte> src(size_t(srcLen), kanzi::byte('A'));
+        int pos = 9996;
+
+        for (int s = 0; s < 15000; s++) {
+            const uint32 cp = uint32(0x1000 + s);
+            const kanzi::byte b0 = kanzi::byte(0xE0 | (cp >> 12));
+            const kanzi::byte b1 = kanzi::byte(0x80 | ((cp >> 6) & 0x3F));
+            const kanzi::byte b2 = kanzi::byte(0x80 | (cp & 0x3F));
+
+            for (int rep = 0; rep < 2; rep++) {
+                src[size_t(pos++)] = b0;
+                src[size_t(pos++)] = b1;
+                src[size_t(pos++)] = b2;
+            }
+        }
+
+        UTFCodec codec;
+        const int maxLen = codec.getMaxEncodedLength(srcLen);
+        vector<kanzi::byte> dst(size_t(maxLen + 64), kanzi::byte(0x7E));
+        SliceArray<kanzi::byte> inSlice(&src[0], srcLen, 0);
+        SliceArray<kanzi::byte> outSlice(&dst[0], maxLen, 0);
+
+        if (codec.forward(inSlice, outSlice, srcLen) != false) {
+            cout << "UTF large-dictionary incompressible input should return false" << endl;
+            return 1;
+        }
+
+        for (int k = maxLen; k < maxLen + 64; k++) {
+            if (dst[size_t(k)] != kanzi::byte(0x7E)) {
+                cout << "UTF forward overflowed getMaxEncodedLength()" << endl;
+                return 1;
+            }
+        }
+    }
+
+    // 3. Invalid UTF-8 rejected in pack() must not poison Context dataType.
+    {
+        const int srcLen = 1024;
+        vector<kanzi::byte> src(size_t(srcLen), kanzi::byte('A'));
+        int pos = 0;
+
+        for (int k = 0; k < 200; k++) {
+            src[size_t(pos++)] = kanzi::byte(0xE4);
+            src[size_t(pos++)] = kanzi::byte(0xB8);
+            src[size_t(pos++)] = kanzi::byte(0x80);
+        }
+
+        src[size_t(pos++)] = kanzi::byte('A');
+        src[size_t(pos++)] = kanzi::byte(0x80); // stray continuation after ASCII
+
+        Context ctx;
+        UTFCodec codec(ctx);
+        vector<kanzi::byte> dst(size_t(codec.getMaxEncodedLength(srcLen)));
+        SliceArray<kanzi::byte> inSlice(&src[0], srcLen, 0);
+        SliceArray<kanzi::byte> outSlice(&dst[0], int(dst.size()), 0);
+
+        if (codec.forward(inSlice, outSlice, srcLen) != false) {
+            cout << "UTF forward should reject stray continuation byte" << endl;
+            return 1;
+        }
+
+        if (ctx.has("dataType")) {
+            cout << "UTF forward poisoned Context dataType on invalid UTF-8" << endl;
+            return 1;
+        }
+    }
+
+    // 4. Truncated 3-continuation prefix succeeds cleanly; 4 invalid continuation bytes at start must be rejected.
+    {
+        const int srcLen = 1024;
+        vector<kanzi::byte> src(srcLen, kanzi::byte(0));
+
+        for (int i = 0; i + 3 <= srcLen; i += 3) {
+            src[size_t(i + 0)] = kanzi::byte(0xE4);
+            src[size_t(i + 1)] = kanzi::byte(0xB8);
+            src[size_t(i + 2)] = kanzi::byte(0x80);
+        }
+
+        src[0] = kanzi::byte(0x80);
+        src[1] = kanzi::byte(0x80);
+        src[2] = kanzi::byte(0x80);
+
+        UTFCodec codec;
+        vector<kanzi::byte> dst(size_t(codec.getMaxEncodedLength(srcLen)));
+        SliceArray<kanzi::byte> inSlice(&src[0], srcLen, 0);
+        SliceArray<kanzi::byte> outSlice(&dst[0], int(dst.size()), 0);
+
+        if (codec.forward(inSlice, outSlice, srcLen) == false) {
+            cout << "UTF forward failed on valid 3-byte truncated prefix" << endl;
+            return 1;
+        }
+
+        vector<kanzi::byte> dec(srcLen, kanzi::byte(0));
+        SliceArray<kanzi::byte> decIn(&dst[0], outSlice._index, 0);
+        SliceArray<kanzi::byte> decOut(&dec[0], srcLen, 0);
+
+        if ((codec.inverse(decIn, decOut, outSlice._index) == false) ||
+            (decOut._index != srcLen) || (memcmp(&dec[0], &src[0], size_t(srcLen)) != 0)) {
+            cout << "UTF roundtrip failed on 3-byte truncated prefix" << endl;
+            return 1;
+        }
+
+        src[3] = kanzi::byte(0x80);
+        SliceArray<kanzi::byte> in4(&src[0], srcLen, 0);
+        SliceArray<kanzi::byte> out4(&dst[0], int(dst.size()), 0);
+
+        if (codec.forward(in4, out4, srcLen) != false) {
+            cout << "UTF forward should reject 4 leading continuation bytes" << endl;
+            return 1;
+        }
+    }
+
+    cout << "UTF corner case tests passed" << endl;
     return 0;
 }
 
@@ -1198,6 +1681,209 @@ static int testFSDLegacyInverse()
     return 0;
 }
 
+static int testFSDCornerCases()
+{
+    cout << endl
+         << "FSD corner cases" << endl;
+
+    // 1. forward must reject count exceeding remaining input without modifying slices or context
+    {
+        const int cap = 1024;
+        vector<kanzi::byte> src(cap, kanzi::byte(0));
+        vector<kanzi::byte> dst(4096, kanzi::byte(0xAA));
+        Context ctx;
+        ctx.putInt("bsVersion", BS_VERSION);
+        FSDCodec codec(ctx);
+        SliceArray<kanzi::byte> input(&src[0], cap, 0);
+        SliceArray<kanzi::byte> output(&dst[0], int(dst.size()), 0);
+
+        if ((codec.forward(input, output, 2048) != false) ||
+            (input._index != 0) || (output._index != 0) ||
+            (ctx.getInt("dataType", Global::UNDEFINED) != Global::UNDEFINED)) {
+            cout << "FSD forward failed to reject count > input remaining" << endl;
+            return 1;
+        }
+    }
+
+    // 2. forward must not tag Context with MULTIMEDIA if post-transform entropy check rejects
+    {
+        const int size = 4096;
+        const int count10 = size / 10; // 409
+        const int count5 = 2 * count10; // 818
+        vector<kanzi::byte> src(size, kanzi::byte(0));
+
+        // Populate overall block with uniform pseudo-random bytes (covering 256 values, high
+        // post-transform entropy), then set the 3 sampled windows to a 64-value ramp so
+        // ent[0] (~768) > ent[1] (passes line 162) while out1/out2 have entropy > 0.99 * ent[0].
+        uint32 rng = 0x12345678u;
+
+        for (int i = 0; i < size; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            src[i] = kanzi::byte(rng >> 24);
+        }
+
+        const int starts[3] = { count10 - 16, count5 * 2 + count10 - 16, count5 * 4 + count10 - 16 };
+
+        for (int s = 0; s < 3; s++) {
+            for (int i = starts[s]; i < starts[s] + count10 + 16; i++)
+                src[i] = kanzi::byte((i - starts[s]) & 63);
+        }
+
+        Context ctx;
+        ctx.putInt("bsVersion", BS_VERSION);
+        FSDCodec codec(ctx);
+        vector<kanzi::byte> dst(codec.getMaxEncodedLength(size), kanzi::byte(0));
+        SliceArray<kanzi::byte> input(&src[0], size, 0);
+        SliceArray<kanzi::byte> output(&dst[0], int(dst.size()), 0);
+
+        if (codec.forward(input, output, size) != false) {
+            cout << "FSD forward unexpectedly accepted mixed block" << endl;
+            return 1;
+        }
+
+        if (ctx.getInt("dataType", Global::UNDEFINED) == Global::MULTIMEDIA) {
+            cout << "FSD forward poisoned Context with MULTIMEDIA on rejection" << endl;
+            return 1;
+        }
+    }
+
+    // 3. inverse must reject truncated dst upfront without corrupting dst or slice indices
+    {
+        const int size = 16;
+        vector<kanzi::byte> encoded(size + 2, kanzi::byte(2));
+        encoded[0] = kanzi::byte(0); // DELTA_CODING, unbucketed
+        encoded[1] = kanzi::byte(1); // dist = 1
+        vector<kanzi::byte> decoded(size - 1, kanzi::byte(0x55));
+        Context ctx;
+        ctx.putInt("bsVersion", BS_VERSION);
+        FSDCodec codec(ctx);
+        SliceArray<kanzi::byte> input(&encoded[0], int(encoded.size()), 0);
+        SliceArray<kanzi::byte> output(&decoded[0], int(decoded.size()), 0);
+
+        if ((codec.inverse(input, output, int(encoded.size())) != false) ||
+            (input._index != 0) || (output._index != 0) ||
+            (decoded[0] != kanzi::byte(0x55))) {
+            cout << "FSD inverse mutated state on truncated v7 dst" << endl;
+            return 1;
+        }
+    }
+
+    cout << "FSD corner cases passed" << endl;
+    return 0;
+}
+
+static int testRLTCornerCases()
+{
+    cout << endl
+         << "RLT corner cases" << endl;
+
+    // 1. Offset SliceArray capacity check: RLT::forward must honor output._index
+    // and never write past output._length.
+    {
+        vector<kanzi::byte> src(64, kanzi::byte('A'));
+        for (int i = 0; i < 64; i += 2)
+            src[i] = kanzi::byte(i);
+
+        vector<kanzi::byte> dst(160, kanzi::byte(0x7E));
+        RLT rlt;
+        // output._index = 64, output._length = 128 -> remaining capacity is 64 (< getMaxEncodedLength(64) = 96)
+        SliceArray<kanzi::byte> in(&src[0], 64, 0);
+        SliceArray<kanzi::byte> out(&dst[0], 128, 64);
+
+        if (rlt.forward(in, out, 64) != false) {
+            cout << "RLT forward should reject insufficient remaining output capacity" << endl;
+            return 1;
+        }
+
+        // Now give sufficient remaining capacity (96 bytes at offset 32 -> length 128)
+        // on a block with a run at index 0 and verify it encodes and decodes cleanly
+        // without writing past index 128.
+        vector<kanzi::byte> runSrc(64, kanzi::byte(0x42));
+        for (int i = 8; i < 64; i++)
+            runSrc[i] = kanzi::byte(i);
+
+        SliceArray<kanzi::byte> in2(&runSrc[0], 64, 0);
+        SliceArray<kanzi::byte> out2(&dst[0], 128, 32);
+
+        if (rlt.forward(in2, out2, 64) == false) {
+            cout << "RLT forward failed on valid offset SliceArray with leading run" << endl;
+            return 1;
+        }
+
+        if (dst[128] != kanzi::byte(0x7E)) {
+            cout << "RLT forward wrote past output._length" << endl;
+            return 1;
+        }
+
+        const int encLen = out2._index - 32;
+        // Leading 8-byte run at index 0 should encode as 1 run (3 bytes), saving 5 bytes:
+        // 1 escape header + 3 run bytes + 56 literals = 60 bytes.
+        if (encLen != 60) {
+            cout << "RLT forward did not encode leading run at index 0 as a single run (len=" << encLen << ")" << endl;
+            return 1;
+        }
+
+        vector<kanzi::byte> dec(64, kanzi::byte(0));
+        SliceArray<kanzi::byte> encView(&dst[0], out2._index, 32);
+        SliceArray<kanzi::byte> decView(&dec[0], 64, 0);
+
+        if (!rlt.inverse(encView, decView, encLen) || (decView._index != 64) ||
+            (memcmp(&dec[0], &runSrc[0], 64) != 0)) {
+            cout << "RLT inverse failed on leading run at index 0" << endl;
+            return 1;
+        }
+    }
+
+    // 2. Full 256-symbol alphabet where escape frequency > 0 (hasEscape == true),
+    // including literal escapes and runs of the escape symbol itself.
+    {
+        vector<kanzi::byte> src;
+        src.reserve(1024);
+
+        // Ensure every byte 0..255 appears at least twice so freqs[escape] > 0
+        for (int i = 0; i < 256; i++) {
+            src.push_back(kanzi::byte(i));
+            src.push_back(kanzi::byte(i ^ 0x55));
+        }
+
+        // Add runs of length 4 (boundary) and 20 for several symbols including 0x00 and 0xFB
+        for (int k = 0; k < 4; k++)
+            src.push_back(kanzi::byte(0));
+
+        for (int k = 0; k < 20; k++)
+            src.push_back(kanzi::byte(0xFB));
+
+        for (int k = 0; k < 300; k++)
+            src.push_back(kanzi::byte(0xAA));
+
+        const int len = int(src.size());
+        Context ctx;
+        ctx.putString("entropy", "HUFFMAN");
+        RLT rlt(ctx);
+        vector<kanzi::byte> dst(rlt.getMaxEncodedLength(len), kanzi::byte(0));
+        SliceArray<kanzi::byte> in(&src[0], len, 0);
+        SliceArray<kanzi::byte> out(&dst[0], int(dst.size()), 0);
+
+        if (!rlt.forward(in, out, len)) {
+            cout << "RLT forward failed on 256-symbol block" << endl;
+            return 1;
+        }
+
+        vector<kanzi::byte> dec(len, kanzi::byte(0));
+        SliceArray<kanzi::byte> enc(&dst[0], out._index, 0);
+        SliceArray<kanzi::byte> rev(&dec[0], len, 0);
+
+        if (!rlt.inverse(enc, rev, out._index) || (rev._index != len) ||
+            (memcmp(&dec[0], &src[0], size_t(len)) != 0)) {
+            cout << "RLT round-trip failed on 256-symbol block" << endl;
+            return 1;
+        }
+    }
+
+    cout << "RLT corner cases passed" << endl;
+    return 0;
+}
+
 static Transform<kanzi::byte>* getByteTransform(string name, Context& ctx)
 {
     if (name.compare("SRT") == 0)
@@ -1208,6 +1894,9 @@ static Transform<kanzi::byte>* getByteTransform(string name, Context& ctx)
 
     if (name.compare("ZRLT") == 0)
         return new ZRLT(ctx);
+
+    if (name.compare("FRZRLT") == 0)
+        return new FRZRLT(ctx);
 
     if (name.compare("LZ") == 0)
         return new LZCodec(ctx);
@@ -1574,7 +2263,7 @@ int testTransformsSpeed(const string& name)
     srand((uint)time(nullptr));
     int iter = 50000;
 
-    if ((name == "ROLZ") || (name == "SRT") || (name == "RANK") || (name == "MTFT"))
+    if ((name == "ROLZ") || (name == "SRT") || (name == "RANK") || (name == "MTFT") || (name == "FRZRLT"))
         iter = 4000;
 
     int size = 30000;
@@ -1731,6 +2420,11 @@ int TestTransforms_main(int argc, const char* argv[])
         if (res != 0)
             return res;
 
+        res = testFRZRLTMalformed();
+
+        if (res != 0)
+            return res;
+
         res = testSRTMalformed();
 
         if (res != 0)
@@ -1756,6 +2450,11 @@ int TestTransforms_main(int argc, const char* argv[])
         if (res != 0)
             return res;
 
+        res = testUTFCornerCases();
+
+        if (res != 0)
+            return res;
+
         res = testTransformCapacityValidation();
 
         if (res != 0)
@@ -1776,17 +2475,27 @@ int TestTransforms_main(int argc, const char* argv[])
         if (res != 0)
             return res;
 
+        res = testFSDCornerCases();
+
+        if (res != 0)
+            return res;
+
+        res = testRLTCornerCases();
+
+        if (res != 0)
+            return res;
+
         vector<string> codecs;
         bool doPerf = true;
 
         if (argc == 1) {
 #if __cplusplus < 201103L
-            string allCodecs[13] = { "LZ", "LZX", "LZP", "ROLZ", "ROLZX", "RLT", "ZRLT", "RANK", "SRT", "NONE", "ALIAS", "MM", "MTFT" };
+            string allCodecs[14] = { "LZ", "LZX", "LZP", "ROLZ", "ROLZX", "RLT", "ZRLT", "FRZRLT", "RANK", "SRT", "NONE", "ALIAS", "MM", "MTFT" };
 
-            for (int i = 0; i < 13; i++)
+            for (int i = 0; i < 14; i++)
                 codecs.push_back(allCodecs[i]);
 #else
-            codecs = { "LZ", "LZX", "LZP", "ROLZ", "ROLZX", "RLT", "ZRLT", "RANK", "SRT", "NONE", "ALIAS", "MM", "MTFT" };
+            codecs = { "LZ", "LZX", "LZP", "ROLZ", "ROLZX", "RLT", "ZRLT", "FRZRLT", "RANK", "SRT", "NONE", "ALIAS", "MM", "MTFT" };
 #endif
         }
         else {
