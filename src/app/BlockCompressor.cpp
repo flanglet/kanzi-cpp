@@ -111,8 +111,17 @@ BlockCompressor::BlockCompressor(const Context& ctx) :
      if (_ctx.has("outputName") == false)
         throw invalid_argument("Missing output name");
 
-    string str = _ctx.getString("outputName");
-    _outputName = (str == "") && (_inputName == "STDIN") ? "STDOUT" : str;
+    string upperInputName = _inputName;
+    transform(upperInputName.begin(), upperInputName.end(), upperInputName.begin(), safeToUpper);
+    _outputName = _ctx.getString("outputName");
+
+    if (_outputName.empty() && (upperInputName == "STDIN"))
+        _outputName = "STDOUT";
+
+#ifndef _WIN32
+    if (_outputName == "/dev/stdout")
+        _outputName = "STDOUT";
+#endif
 
     if (Global::isReservedName(_outputName))
         throw invalid_argument("'" + _outputName + "' is a reserved name");
@@ -247,9 +256,10 @@ int BlockCompressor::compress(uint64& outputSize)
     }
 
     InfoPrinter listener(_verbosity, InfoPrinter::COMPRESSION, cout);
+    vector<Listener<Event>*> listeners(_listeners);
 
     if (_verbosity > 2)
-        addListener(listener);
+        listeners.push_back(&listener);
 
     int res = 0;
     uint64 read = 0;
@@ -279,14 +289,8 @@ int BlockCompressor::compress(uint64& outputSize)
 
         if ((buffer.st_mode & S_IFDIR) != 0) {
             inputIsDir = true;
-
-            if ((formattedInName.size() != 0) && (formattedInName[formattedInName.size() - 1] == '.')) {
-                formattedInName.resize(formattedInName.size() - 1);
-            }
-
-            if ((formattedInName.size() != 0) && (formattedInName[formattedInName.size() - 1] != PATH_SEPARATOR)) {
-                formattedInName += PATH_SEPARATOR;
-            }
+            // Use the exact directory prefix produced by createFileList().
+            formattedInName = _inputName;
 
             if ((formattedOutName.size() != 0) && (specialOutput == false)) {
                 if (STAT(formattedOutName.c_str(), &buffer) != 0) {
@@ -348,7 +352,7 @@ int BlockCompressor::compress(uint64& outputSize)
 
         _ctx.putString("inputName", iName);
         _ctx.putString("outputName", oName);
-        FileCompressTask<FileCompressResult> task(_ctx, _listeners);
+        FileCompressTask<FileCompressResult> task(_ctx, listeners);
         FileCompressResult fcr = task.run();
         res = fcr._code;
         read = fcr._read;
@@ -402,7 +406,7 @@ int BlockCompressor::compress(uint64& outputSize)
                 taskCtx.putString("inputName", iName);
                 taskCtx.putString("outputName", oName);
                 taskCtx.putInt("blockSize", blockSize);
-                tasks.push_back(new FileCompressTask<FileCompressResult>(taskCtx, _listeners));
+                tasks.push_back(new FileCompressTask<FileCompressResult>(taskCtx, listeners));
             }
 
             bool doConcurrent = _jobs > 1;
@@ -523,9 +527,6 @@ int BlockCompressor::compress(uint64& outputSize)
         }
     }
 
-    if (_verbosity > 2)
-        removeListener(listener);
-
     outputSize += written;
     return res;
 }
@@ -562,7 +563,7 @@ void BlockCompressor::getTransformAndCodec(int level, string tranformAndCodec[2]
         break;
 
     case 1:
-        tranformAndCodec[0] = "LZX";
+        tranformAndCodec[0] = "LZF";
         tranformAndCodec[1] = "NONE";
         break;
 
@@ -582,12 +583,12 @@ void BlockCompressor::getTransformAndCodec(int level, string tranformAndCodec[2]
         break;
 
     case 5:
-        tranformAndCodec[0] = "TEXT+UTF+BWT+RANK+ZRLT";
+        tranformAndCodec[0] = "LZP+TEXT+UTF+BWT+FRZRLT";
         tranformAndCodec[1] = "ANS0";
         break;
 
     case 6:
-        tranformAndCodec[0] = "TEXT+UTF+BWT+SRT+ZRLT";
+        tranformAndCodec[0] = "LZP+TEXT+UTF+BWT+SRT+ZRLT";
         tranformAndCodec[1] = "FPAQ";
         break;
 
@@ -712,24 +713,19 @@ T FileCompressTask<T>::run()
                     return T(Error::ERR_OVERWRITE_FILE, 0, 0, sserr.str());
                 }
 
-                // Delete output file to ensure consistent performance
-                remove(outputName.c_str());
+                // Recreate regular files for consistent performance. Preserve pipes and devices.
+                if ((buffer.st_mode & S_IFMT) == S_IFREG)
+                    remove(outputName.c_str());
             }
 
             os = new ofstream(outputName.c_str(), ofstream::out | ofstream::binary);
 
             if (!*os) {
                 string errMsg;
+                const size_t idx = outputName.find_last_of(PATH_SEPARATOR);
 
-                if (overwrite == true) {
-                    // Attempt to create the full folder hierarchy to file
-                    string parentDir = outputName;
-                    size_t idx = outputName.find_last_of(PATH_SEPARATOR);
-
-                    if (idx != string::npos)
-                        parentDir.resize(idx);
-
-                    int rmkd = mkdirAll(parentDir);
+                if (overwrite && (idx != string::npos) && (idx != 0)) {
+                    const int rmkd = mkdirAll(outputName.substr(0, idx));
 
                     if ((rmkd == 0) || (rmkd == EEXIST)) {
                         delete os;
@@ -988,7 +984,7 @@ T FileCompressTask<T>::run()
 
         if ((verbosity > 1) && (delta > 0) && (read > 0)) {
             double b2KiB = double(1000) / double(1024);
-            ss << "Throughput (KiB/s): " << uint(double(read) * b2KiB / delta);
+            ss << "Throughput (KiB/s): " << uint64(double(read) * b2KiB / delta);
             log.println(ss.str(), true);
             ss.str(string());
         }
