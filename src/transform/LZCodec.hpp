@@ -60,6 +60,7 @@ namespace kanzi {
             _tkBuf = nullptr;
             _mLenBuf = nullptr;
             _mBuf = nullptr;
+            _litLenBuf = nullptr;
             _bufferSize = 0;
             _pCtx = nullptr;
         }
@@ -72,6 +73,7 @@ namespace kanzi {
             _tkBuf = nullptr;
             _mLenBuf = nullptr;
             _mBuf = nullptr;
+            _litLenBuf = nullptr;
             _bufferSize = 0;
         }
 
@@ -83,6 +85,7 @@ namespace kanzi {
             if (_mLenBuf != nullptr) delete[] _mLenBuf;
             if (_mBuf != nullptr) delete[] _mBuf;
             if (_tkBuf != nullptr) delete[] _tkBuf;
+            if (_litLenBuf != nullptr) delete[] _litLenBuf;
         }
 
         bool forward(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
@@ -113,9 +116,13 @@ namespace kanzi {
         byte* _mLenBuf;
         byte* _mBuf;
         byte* _tkBuf;
+        byte* _litLenBuf;
         int _bufferSize;
         Context* _pCtx;
 
+        template <bool V8>
+        bool inverseStream(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
+        bool inverseV8(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
         bool inverseV7(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
         bool inverseV6(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
         bool inverseV5(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
@@ -213,8 +220,8 @@ namespace kanzi {
     // Meant to be used without entropy stage
     class LZFCodec FINAL : public Transform<byte> {
     public:
-        LZFCodec() : _hashes(nullptr) {}
-        LZFCodec(Context&) : _hashes(nullptr) {}
+        LZFCodec() : _hashes(nullptr), _hashSize(0) {}
+        LZFCodec(Context&) : _hashes(nullptr), _hashSize(0) {}
 
         ~LZFCodec() { delete[] _hashes; }
 
@@ -236,9 +243,10 @@ namespace kanzi {
         static const int MIN_BLOCK_LENGTH;
 
         int32* _hashes;
+        int _hashSize;
 
-        static int hash(const byte* p);
-        static int hash(uint64 value);
+        static int hash(const byte* p, uint shift);
+        static int hash(uint64 value, uint shift);
         static bool equals6(uint64 value, const byte* p);
         static int findMatch(const byte src[], int pos, int ref, int limit);
         static int writeLength(byte dst[], int length);
@@ -246,14 +254,19 @@ namespace kanzi {
     };
 
 
-    inline int LZFCodec::hash(uint64 value)
+    inline int LZFCodec::hash(uint64 value, uint shift)
     {
-        return int(((value << 16) * 0x1E35A7BD) >> (64 - HASH_LOG));
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+        return int(((value << 16) * uint64(0xCF1BBCDCB7A56463ULL)) >> shift);
+#else
+        const uint64 mult = (uint64(0xCF1BBCDCU) << 32) | uint64(0xB7A56463U);
+        return int(((value << 16) * mult) >> shift);
+#endif
     }
 
-    inline int LZFCodec::hash(const byte* p)
+    inline int LZFCodec::hash(const byte* p, uint shift)
     {
-        return hash(uint64(LittleEndian::readLong64(p)));
+        return hash(uint64(LittleEndian::readLong64(p)), shift);
     }
 
     inline bool LZFCodec::equals6(uint64 value, const byte* p)
