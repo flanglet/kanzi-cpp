@@ -93,7 +93,9 @@ namespace kanzi {
        int* _sa;
        int _bufferSize;
        int _saSize;
-       int _primaryIndexes[8];
+       int _primaryIndexes[16];
+       int _chunks;
+       bool _chunksExplicit;
        DivSufSort _saAlgo;
        int _jobs;
 #ifdef CONCURRENCY_ENABLED
@@ -121,6 +123,8 @@ namespace kanzi {
 
        bool setPrimaryIndex(int n, int primaryIndex);
 
+       bool setChunkCount(int chunks); // Overrides size-based inference for the next inverse call
+
        int getMaxEncodedLength(int srcLen) const { return srcLen; }
 
        static int getBWTChunks(int size);
@@ -129,7 +133,7 @@ namespace kanzi {
 
    inline int BWT::getBWTChunks(int size)
    {
-       return (size < BLOCK_SIZE_THRESHOLD1) ? 1 : 8;
+       return (size < BLOCK_SIZE_THRESHOLD1) ? 1 : ((size <= BLOCK_SIZE_THRESHOLD2) ? 8 : 16);
    }
 }
 #endif

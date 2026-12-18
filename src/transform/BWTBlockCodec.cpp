@@ -114,7 +114,12 @@ bool BWTBlockCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::by
        if ((input._length - input._index < headerSize) || (blockSize < headerSize))
            return false;
 
-       if (chunks != BWT::getBWTChunks(blockSize - headerSize))
+       const int expected = BWT::getBWTChunks(blockSize - headerSize);
+
+       if ((chunks != expected) && !((expected == 16) && (chunks == 8)))
+           return false;
+
+       if (_pBWT->setChunkCount(chunks) == false)
            return false;
 
        // Read header
@@ -138,7 +143,11 @@ bool BWTBlockCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::by
        blockSize -= headerSize;
     }
     else {
-       const int chunks = BWT::getBWTChunks(blockSize);
+       // Older BWT headers do not record the number of chunks.
+       const int chunks = (blockSize < 256) ? 1 : 8;
+
+       if (_pBWT->setChunkCount(chunks) == false)
+           return false;
 
        for (int i = 0; i < chunks; i++) {
            // Read block header (mode + primary index)

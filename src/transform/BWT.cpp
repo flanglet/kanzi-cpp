@@ -52,6 +52,8 @@ BWT::BWT(int jobs)
     _sa = nullptr;
     _bufferSize = 0;
     _saSize = 0;
+    _chunks = 0;
+    _chunksExplicit = false;
 
 #ifdef CONCURRENCY_ENABLED
     _pool = nullptr;
@@ -64,7 +66,7 @@ BWT::BWT(int jobs)
 #endif
 
     _jobs = jobs;
-    memset(_primaryIndexes, 0, sizeof(int) * 8);
+    memset(_primaryIndexes, 0, sizeof(_primaryIndexes));
 }
 
 
@@ -74,6 +76,8 @@ BWT::BWT(Context& ctx)
     _sa = nullptr;
     _bufferSize = 0;
     _saSize = 0;
+    _chunks = 0;
+    _chunksExplicit = false;
     int jobs = ctx.getInt("jobs", 1);
 
 #ifdef CONCURRENCY_ENABLED
@@ -87,15 +91,25 @@ BWT::BWT(Context& ctx)
 #endif
 
     _jobs = jobs;
-    memset(_primaryIndexes, 0, sizeof(int) * 8);
+    memset(_primaryIndexes, 0, sizeof(_primaryIndexes));
 }
 
 bool BWT::setPrimaryIndex(int n, int primaryIndex)
 {
-    if ((primaryIndex < 0) || (n < 0) || (n >= 8))
+    if ((primaryIndex < 0) || (n < 0) || (n >= 16))
         return false;
 
     _primaryIndexes[n] = primaryIndex;
+    return true;
+}
+
+bool BWT::setChunkCount(int chunks)
+{
+    if ((chunks != 1) && (chunks != 8) && (chunks != 16))
+        return false;
+
+    _chunks = chunks;
+    _chunksExplicit = true;
     return true;
 }
 
@@ -135,7 +149,10 @@ bool BWT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
          _saSize = count;
     }
 
-    if (_saAlgo.computeBWT(src, dst, _sa, count, _primaryIndexes, getBWTChunks(count)) == false)
+    _chunks = getBWTChunks(count);
+    _chunksExplicit = false;
+
+    if (_saAlgo.computeBWT(src, dst, _sa, count, _primaryIndexes, _chunks) == false)
         return false;
 
     input._index += count;
@@ -145,6 +162,9 @@ bool BWT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
 bool BWT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
 {
+    const bool chunksExplicit = _chunksExplicit;
+    _chunksExplicit = false;
+
     if (count == 0)
         return true;
 
@@ -159,6 +179,9 @@ bool BWT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         (count > output._length - output._index) ||
         (count > MAX_BLOCK_SIZE))
         return false;
+
+    if (chunksExplicit == false)
+        _chunks = getBWTChunks(count);
 
     if (count == 1) {
         if ((input._index >= input._length) || (output._index >= output._length))
@@ -225,7 +248,7 @@ bool BWT::inverseMergeTPSI(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byt
         buckets[val]++;
     }
 
-    if (getBWTChunks(count) != 8) {
+    if (_chunks != 8) {
         int t = pIdx - 1;
         int n = 0;
 
@@ -300,13 +323,283 @@ bool BWT::inverseMergeTPSI(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byt
     return true;
 }
 
+// Compare two words so a 16-byte repeated-symbol run needs only two loads.
+static bool isBWTRun16(const kanzi::byte* src, uint64 repeated)
+{
+    uint64 first, last;
+    memcpy(&first, src, sizeof(first));
+    memcpy(&last, &src[8], sizeof(last));
+    return first == repeated && last == repeated;
+}
+
+// Scatter rows in [first, last) into bigram buckets. freqs[c] is pre-adjusted
+// for c > cP so src[p] needs no per-byte branch on pIdx; only the single
+// occurrence (p == skipP && c == cP) is skipped.
+static void scatterBWTRows(const kanzi::byte src[], uint buffer[], uint buckets[],
+    uint freqs[], int first, int last, uint rowOffset, int cP, int& skipP)
+{
+    const uint64 repeat = (uint64(0x01010101) << 32) | uint64(0x01010101);
+    int n = first;
+
+    while (n < last) {
+        const int limit = min(n + 16, last);
+
+        if (limit - n == 16) {
+            const int c = int(src[n]);
+
+            if ((src[n] == src[n + 1]) && isBWTRun16(&src[n], repeat * uint(c))) {
+                const int p = int(freqs[c]);
+
+                // Keep the 16-byte probe on one side of skipP.
+                if ((c != cP) || (p + 15 < skipP) || (skipP < 0)) {
+                    const int d = int(src[p]);
+
+                    if (isBWTRun16(&src[p], repeat * uint(d))) {
+                        // A constant bigram maps to 16 consecutive rows.
+                        uint& bucket = buckets[(d << 8) | c];
+                        uint* rows = &buffer[bucket];
+
+                        for (int k = 0; k < 16; k++)
+                            rows[k] = uint(n + k) + rowOffset;
+
+                        bucket += 16;
+                        freqs[c] += 16;
+                        n += 16;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        for (; n < limit; n++) {
+            const int c = int(src[n]);
+            const int p = int(freqs[c]++);
+
+            if (KANZI_UNLIKELY((p == skipP) && (c == cP))) {
+                freqs[c]--;
+                skipP = -1;
+                continue;
+            }
+
+            const int d = int(src[p]);
+            buffer[buckets[(d << 8) | c]++] = uint(n) + rowOffset;
+        }
+    }
+}
+
+#ifdef CONCURRENCY_ENABLED
+
+// Each worker owns source occurrences and private counters. Prefix sums turn
+// those counters into disjoint destination ranges before workers fill the map.
+class BWTSetupTask : public Task<int> {
+public:
+    const kanzi::byte* src;
+    uint* data;
+    uint* counts;
+    uint* freqs;
+    uint* buckets;
+    int start;
+    int end;
+    int total;
+    int primary;
+    int phase;
+
+    BWTSetupTask(const kanzi::byte source[], uint map[], uint scratch[],
+        int first, int last, int size, int index)
+        : src(source), data(map), counts(scratch), freqs(&scratch[256]),
+          buckets(&scratch[512]), start(first), end(last), total(size),
+          primary(index), phase(0) {}
+
+    int run()
+    {
+        if (phase == 0) {
+            // Complete all clears before any worker writes scattered map rows.
+            // On a new allocation this also distributes first touch across workers.
+            memset(&data[start], 0, size_t(end - start + (end == total)) * sizeof(uint));
+            memset(counts, 0, 256 * sizeof(uint));
+            Global::computeHistogram(&src[start], end - start, counts);
+        }
+        else if (phase == 1) {
+            memset(buckets, 0, 65536 * sizeof(uint));
+
+            for (int c = 0; c < 256; c++) {
+                if (counts[c] == 0)
+                    continue;
+
+                const int first = int(freqs[c]);
+                const int last = first + int(counts[c]);
+                const int lo = first - (first > primary ? 1 : 0);
+                const int hi = last - (last > primary ? 1 : 0);
+                Global::computeHistogram(&src[lo], hi - lo, &buckets[c << 8]);
+            }
+        }
+        else {
+            if (start < primary)
+                mapRows(start, min(end, primary), 0);
+
+            if (end > primary)
+                mapRows(max(start, primary), end, 1);
+        }
+
+        return 0;
+    }
+
+private:
+    void mapRows(int first, int last, int offset)
+    {
+        const uint64 repeat = (uint64(0x01010101) << 32) | uint64(0x01010101);
+        int n = first;
+
+        while (n < last) {
+            const int limit = min(n + 16, last);
+
+            if (limit - n == 16) {
+                const int c = int(src[n]);
+                const int p = int(freqs[c]);
+
+                if ((p + 15 < primary || (p > primary && p + 15 <= total)) &&
+                    isBWTRun16(&src[n], repeat * uint(c))) {
+                    const int q = p - (p > primary ? 1 : 0);
+                    const int d = int(src[q]);
+
+                    if (isBWTRun16(&src[q], repeat * uint(d))) {
+                        uint& bucket = buckets[(c << 8) | d];
+                        uint* rows = &data[bucket];
+
+                        for (int k = 0; k < 16; k++)
+                            rows[k] = uint(n + k + offset);
+
+                        bucket += 16;
+                        freqs[c] += 16;
+                        n += 16;
+                        continue;
+                    }
+                }
+            }
+
+            for (; n < limit; n++) {
+                const int c = int(src[n]);
+                const int p = int(freqs[c]++);
+
+                if (p != primary) {
+                    const int d = int(src[p - (p > primary ? 1 : 0)]);
+                    data[buckets[(c << 8) | d]++] = uint(n + offset);
+                }
+            }
+        }
+    }
+};
+
+static void runBWTSetupTasks(vector<BWTSetupTask>& tasks, ThreadPool* pool, int phase)
+{
+    vector<future<int> > futures;
+    futures.reserve(tasks.size());
+
+    try {
+        for (size_t t = 0; t < tasks.size(); t++) {
+            tasks[t].phase = phase;
+
+            if (pool == nullptr)
+                futures.push_back(std::async(launch::async, &BWTSetupTask::run, &tasks[t]));
+            else
+                futures.push_back(pool->schedule(&BWTSetupTask::run, &tasks[t]));
+        }
+
+        for (size_t t = 0; t < futures.size(); t++)
+            futures[t].get();
+    }
+    catch (...) {
+        for (size_t t = 0; t < futures.size(); t++) {
+            if (futures[t].valid())
+                futures[t].wait();
+        }
+
+        throw;
+    }
+}
+
+static void setupBWTParallel(const kanzi::byte src[], uint data[], int count,
+    int primary, int jobs, uint buckets[], uint16 fastBits[], int shift, ThreadPool* pool)
+{
+    const int stride = 65536 + 512;
+    uint* scratch = new uint[size_t(jobs) * stride];
+
+    try {
+        vector<BWTSetupTask> tasks;
+        tasks.reserve(jobs);
+        const int step = (count / jobs) & ~1023;
+
+        for (int t = 0; t < jobs; t++) {
+            const int end = t + 1 == jobs ? count : (t + 1) * step;
+            tasks.push_back(BWTSetupTask(src, data, &scratch[t * stride],
+                t * step, end, count, primary));
+        }
+
+        runBWTSetupTasks(tasks, pool, 0);
+
+        // Each worker's first occurrence of a symbol follows earlier workers'
+        // occurrences, preserving the serial stable ordering of equal symbols.
+        int sum = 1;
+
+        for (int c = 0; c < 256; c++) {
+            for (int t = 0; t < jobs; t++) {
+                tasks[t].freqs[c] = uint(sum);
+                sum += tasks[t].counts[c];
+            }
+        }
+
+        runBWTSetupTasks(tasks, pool, 1);
+        sum = 1;
+        const int lastc = int(src[0]);
+        int v = 0;
+
+        for (int d = 0; d < 256; d++) {
+            if (d == lastc)
+                sum++;
+
+            for (int c = 0; c < 256; c++) {
+                const int start = sum;
+                const int key = (c << 8) | d;
+
+                for (int t = 0; t < jobs; t++) {
+                    const uint size = tasks[t].buckets[key];
+                    tasks[t].buckets[key] = uint(sum);
+                    sum += size;
+                }
+
+                // Decoding needs the final bucket ends. Workers mutate only
+                // their private starts while writing disjoint parts of the map.
+                buckets[(d << 8) | c] = uint(sum);
+
+                if (start != sum) {
+                    for (; v <= ((sum - 1) >> shift); v++)
+                        fastBits[v] = uint16((d << 8) | c);
+                }
+            }
+        }
+
+        runBWTSetupTasks(tasks, pool, 2);
+    }
+    catch (...) {
+        delete[] scratch;
+        throw;
+    }
+
+    delete[] scratch;
+}
+
+#endif
+
 // When count > BLOCK_SIZE_THRESHOLD2, biPSIv2 algo
+// It groups source rows by two-symbol keys, builds the inverse row map from
+// those buckets, then decodes independent chunks in parallel. Checkpoints
+// speed bucket construction, and repeated bigrams batch row-map assignments.
 bool BWT::inverseBiPSIv2(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
 {
     // Lazy dynamic memory allocations
     if (_bufferSize < count + 1) {
         const int newSize = max(count + 1, 256);
-        uint* buffer = new uint[newSize];
+        uint* buffer = new uint[newSize]();
         delete[] _buffer;
         _buffer = buffer;
         _bufferSize = newSize;
@@ -319,7 +612,7 @@ bool BWT::inverseBiPSIv2(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     if ((pIdx <= 0) || (pIdx > count))
         return false;
 
-    for (int i = 1; i < 8; i++) {
+    for (int i = 1; i < _chunks; i++) {
         const int p = getPrimaryIndex(i);
 
         if ((p <= 0) || (p > count))
@@ -334,91 +627,154 @@ bool BWT::inverseBiPSIv2(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 
     try {
         buckets = new uint[65536];
-        memset(&buckets[0], 0, 65536 * sizeof(uint));
-        uint freqs[256] = { 0 };
-        Global::computeHistogram(&input._array[input._index], count, freqs);
-
-        for (int sum = 1, c = 0; c < 256; c++) {
-            const int f = sum;
-            sum += int(freqs[c]);
-            freqs[c] = f;
-
-            if (f != sum) {
-                uint* ptr = &buckets[c << 8];
-                const int hi = min(sum, pIdx);
-
-                for (int i = f; i < hi; i++)
-                    ptr[int(src[i])]++;
-
-                const int lo = max(f - 1, pIdx);
-
-                for (int i = lo; i < sum - 1; i++)
-                    ptr[int(src[i])]++;
-            }
-        }
-
         const int lastc = int(src[0]);
-        fastBits = new uint16[MASK_FASTBITS + 1];
-        memset(&fastBits[0], 0, size_t(MASK_FASTBITS + 1) * sizeof(uint16));
-        int shift = 0;
 
-        while ((count >> shift) > MASK_FASTBITS)
-            shift++;
+#ifdef CONCURRENCY_ENABLED
+        if (_jobs > 1 && count >= (8 << 20)) {
+            int shift = 0;
 
-        for (int v = 0, sum = 1, c = 0; c < 256; c++) {
-            if (c == lastc)
-                sum++;
+            while ((count >> shift) > MASK_FASTBITS)
+                shift++;
 
-            uint* ptr = &buckets[c];
+            const int fastBitsSize = (count >> shift) + 1;
+            fastBits = new uint16[fastBitsSize];
+            memset(&fastBits[0], 0, size_t(fastBitsSize) * sizeof(uint16));
+            const int setupJobs = min(_jobs, _chunks);
+            setupBWTParallel(src, _buffer, count, pIdx, setupJobs, buckets, fastBits, shift, _pool);
+        }
+        else
+#endif
+        {
+            memset(&buckets[0], 0, 65536 * sizeof(uint));
+            uint freqs[256] = { 0 };
 
-            for (int d = 0; d < 256; d++) {
-                const int s = sum;
-                sum += ptr[d << 8];
-                ptr[d << 8] = s;
+            // Save cumulative histograms in the mapping buffer until mapping begins.
+            // The checkpoint spacing balances stored histograms against edge rescans.
+            int checkpointShift = 11;
 
-                if (s == sum)
-                    continue;
+            while (checkpointShift < 16 && (1 << (2 * checkpointShift - 1)) < count)
+                checkpointShift++;
 
-                for (; v <= ((sum - 1) >> shift); v++)
-                    fastBits[v] = uint16((c << 8) | d);
+            const int checkpointSize = 1 << checkpointShift;
+            const int checkpointCount = count >> checkpointShift;
+            memset(_buffer, 0, 256 * sizeof(uint));
+
+            // Each checkpoint stores counts for the source prefix ending at that point.
+            for (int k = 0; k < checkpointCount; k++) {
+                Global::computeHistogram(&src[k << checkpointShift], checkpointSize, freqs);
+                memcpy(&_buffer[(k + 1) << 8], freqs, 256 * sizeof(uint));
             }
-        }
 
-        memset(&_buffer[0], 0, size_t(count) * sizeof(uint));
-        int n = 0;
+            Global::computeHistogram(&src[checkpointCount << checkpointShift],
+                count - (checkpointCount << checkpointShift), freqs);
 
-        while (n < pIdx) {
-            const int c = int(src[n]);
-            const int p = freqs[c];
+            // Find tile-aligned bounds for the symbols present in this block.
+            int symbolStart = 0;
+            while ((symbolStart < 255) && (freqs[symbolStart] == 0))
+                symbolStart++;
 
-            if (p < pIdx)
-                _buffer[buckets[(c << 8) | int(src[p])]++] = n;
-            else if (p > pIdx)
-                _buffer[buckets[(c << 8) | int(src[p - 1])]++] = n;
+            int symbolEnd = 256;
+            while ((symbolEnd > symbolStart + 1) && (freqs[symbolEnd - 1] == 0))
+                symbolEnd--;
 
-            freqs[c]++;
-            n++;
-        }
+            symbolStart &= ~7;
+            symbolEnd = (symbolEnd + 7) & ~7;
 
-        while (n < count) {
-            const int c = int(src[n]);
-            const int p = freqs[c];
-            freqs[c]++;
-            n++;
+            for (int sum = 1, c = 0; c < 256; c++) {
+                const int f = sum;
+                sum += int(freqs[c]);
+                freqs[c] = f;
 
-            if (p < pIdx)
-                _buffer[buckets[(c << 8) | int(src[p])]++] = n;
-            else if (p > pIdx)
-                _buffer[buckets[(c << 8) | int(src[p - 1])]++] = n;
-        }
+                if (f != sum) {
+                    uint* ptr = &buckets[c << 8];
+                    // Exclude the primary row, then count this symbol's source interval.
+                    const int start = f - (f > pIdx ? 1 : 0);
+                    const int end = sum - (sum > pIdx ? 1 : 0);
+                    const int first = (start + checkpointSize - 1) >> checkpointShift;
+                    const int last = end >> checkpointShift;
 
-        for (int c = 0; c < 256; c++) {
-            for (int d = 0; d < c; d++) {
-                swap(buckets[(d << 8) | c], buckets[(c << 8) | d]);
+                    // Subtract full checkpoint prefixes and scan the two partial edges.
+                    if (last > first) {
+                        const uint* low = &_buffer[first << 8];
+                        const uint* high = &_buffer[last << 8];
+
+                        for (int d = 0; d < 256; d++)
+                            ptr[d] = high[d] - low[d];
+
+                        Global::computeHistogram(&src[start], (first << checkpointShift) - start, ptr);
+                        Global::computeHistogram(&src[last << checkpointShift], end - (last << checkpointShift), ptr);
+                    }
+                    else {
+                        Global::computeHistogram(&src[start], end - start, ptr);
+                    }
+                }
             }
+
+            // Counts outside the active byte range are zero, so transpose only its tiles.
+            for (int c = symbolStart; c < symbolEnd; c += 8) {
+                for (int d = symbolStart; d <= c; d += 8) {
+                    for (int x = c; x < c + 8; x++) {
+                        const int end = d == c ? x : d + 8;
+                        for (int y = d; y < end; y++)
+                            swap(buckets[(y << 8) | x], buckets[(x << 8) | y]);
+                    }
+                }
+            }
+
+            int shift = 0;
+
+            while ((count >> shift) > MASK_FASTBITS)
+                shift++;
+
+            const int fastBitsSize = (count >> shift) + 1;
+            fastBits = new uint16[fastBitsSize];
+            memset(&fastBits[0], 0, size_t(fastBitsSize) * sizeof(uint16));
+
+            for (int v = 0, sum = 1, c = 0; c < 256; c++) {
+                if (c == lastc)
+                    sum++;
+
+                uint* ptr = &buckets[c << 8];
+
+                for (int d = 0; d < 256; d++) {
+                    const int s = sum;
+                    sum += ptr[d];
+                    ptr[d] = s;
+
+                    if (s == sum)
+                        continue;
+
+                    for (; v <= ((sum - 1) >> shift); v++)
+                        fastBits[v] = uint16((c << 8) | d);
+                }
+            }
+
+            // Every slot in [1..count] except the lastc sentinel is written below.
+            _buffer[0] = 0;
+            _buffer[buckets[lastc << 8] - 1] = 0;
+
+            // Locate the unique symbol whose frequency range contains pIdx and
+            // pre-decrement freqs[c] for all c > cP so src[p] needs no branch.
+            int cP = 255;
+
+            for (int c = 0; c < 256; c++) {
+                const uint endC = (c < 255) ? freqs[c + 1] : uint(count + 1);
+
+                if ((int(freqs[c]) <= pIdx) && (pIdx < int(endC))) {
+                    cP = c;
+                    break;
+                }
+            }
+
+            for (int c = cP + 1; c < 256; c++)
+                freqs[c]--;
+
+            int skipP = pIdx;
+            scatterBWTRows(src, _buffer, buckets, freqs, 0, pIdx, 0, cP, skipP);
+            scatterBWTRows(src, _buffer, buckets, freqs, pIdx, count, 1, cP, skipP);
         }
 
-        const int chunks = getBWTChunks(count);
+        const int chunks = _chunks;
 
         // Build inverse
         const int st = count / chunks;
@@ -535,6 +891,163 @@ T InverseBiPSIv2Task<T>::run()
     kanzi::byte* d6 = &_dst[6 * _ckSize];
     kanzi::byte* d7 = &_dst[7 * _ckSize];
 
+    // Interleave sixteen independent inverse walks when one worker owns all chunks.
+    if (_start + 15 * _ckSize <= _total) {
+        for (; c + 16 <= _lastChunk; c += 16) {
+            const int lastLength = min(_ckSize, _total - (c + 15) * _ckSize);
+            const int pairEnd = lastLength & ~1;
+            uint p0 = _primaryIndexes[c + 0];
+            kanzi::byte* d0 = &_dst[(c + 0) * _ckSize];
+            uint p1 = _primaryIndexes[c + 1];
+            kanzi::byte* d1 = &_dst[(c + 1) * _ckSize];
+            uint p2 = _primaryIndexes[c + 2];
+            kanzi::byte* d2 = &_dst[(c + 2) * _ckSize];
+            uint p3 = _primaryIndexes[c + 3];
+            kanzi::byte* d3 = &_dst[(c + 3) * _ckSize];
+            uint p4 = _primaryIndexes[c + 4];
+            kanzi::byte* d4 = &_dst[(c + 4) * _ckSize];
+            uint p5 = _primaryIndexes[c + 5];
+            kanzi::byte* d5 = &_dst[(c + 5) * _ckSize];
+            uint p6 = _primaryIndexes[c + 6];
+            kanzi::byte* d6 = &_dst[(c + 6) * _ckSize];
+            uint p7 = _primaryIndexes[c + 7];
+            kanzi::byte* d7 = &_dst[(c + 7) * _ckSize];
+            uint p8 = _primaryIndexes[c + 8];
+            kanzi::byte* d8 = &_dst[(c + 8) * _ckSize];
+            uint p9 = _primaryIndexes[c + 9];
+            kanzi::byte* d9 = &_dst[(c + 9) * _ckSize];
+            uint p10 = _primaryIndexes[c + 10];
+            kanzi::byte* d10 = &_dst[(c + 10) * _ckSize];
+            uint p11 = _primaryIndexes[c + 11];
+            kanzi::byte* d11 = &_dst[(c + 11) * _ckSize];
+            uint p12 = _primaryIndexes[c + 12];
+            kanzi::byte* d12 = &_dst[(c + 12) * _ckSize];
+            uint p13 = _primaryIndexes[c + 13];
+            kanzi::byte* d13 = &_dst[(c + 13) * _ckSize];
+            uint p14 = _primaryIndexes[c + 14];
+            kanzi::byte* d14 = &_dst[(c + 14) * _ckSize];
+            uint p15 = _primaryIndexes[c + 15];
+            kanzi::byte* d15 = &_dst[(c + 15) * _ckSize];
+            for (int i = 0; i < pairEnd; i += 2) {
+                prefetchRead(&_data[p0]);
+                prefetchRead(&_data[p1]);
+                prefetchRead(&_data[p2]);
+                prefetchRead(&_data[p3]);
+                prefetchRead(&_data[p4]);
+                prefetchRead(&_data[p5]);
+                prefetchRead(&_data[p6]);
+                prefetchRead(&_data[p7]);
+                prefetchRead(&_data[p8]);
+                prefetchRead(&_data[p9]);
+                prefetchRead(&_data[p10]);
+                prefetchRead(&_data[p11]);
+                prefetchRead(&_data[p12]);
+                prefetchRead(&_data[p13]);
+                prefetchRead(&_data[p14]);
+                prefetchRead(&_data[p15]);
+                uint16 s0;
+                uint16 s1;
+                uint16 s2;
+                uint16 s3;
+                uint16 s4;
+                uint16 s5;
+                uint16 s6;
+                uint16 s7;
+                uint16 s8;
+                uint16 s9;
+                uint16 s10;
+                uint16 s11;
+                uint16 s12;
+                uint16 s13;
+                uint16 s14;
+                uint16 s15;
+                DECODE_BWT(p0, s0);
+                DECODE_BWT(p1, s1);
+                DECODE_BWT(p2, s2);
+                DECODE_BWT(p3, s3);
+                DECODE_BWT(p4, s4);
+                DECODE_BWT(p5, s5);
+                DECODE_BWT(p6, s6);
+                DECODE_BWT(p7, s7);
+                DECODE_BWT(p8, s8);
+                DECODE_BWT(p9, s9);
+                DECODE_BWT(p10, s10);
+                DECODE_BWT(p11, s11);
+                DECODE_BWT(p12, s12);
+                DECODE_BWT(p13, s13);
+                DECODE_BWT(p14, s14);
+                DECODE_BWT(p15, s15);
+                d0[i] = kanzi::byte(s0 >> 8);
+                d0[i + 1] = kanzi::byte(s0);
+                d1[i] = kanzi::byte(s1 >> 8);
+                d1[i + 1] = kanzi::byte(s1);
+                d2[i] = kanzi::byte(s2 >> 8);
+                d2[i + 1] = kanzi::byte(s2);
+                d3[i] = kanzi::byte(s3 >> 8);
+                d3[i + 1] = kanzi::byte(s3);
+                d4[i] = kanzi::byte(s4 >> 8);
+                d4[i + 1] = kanzi::byte(s4);
+                d5[i] = kanzi::byte(s5 >> 8);
+                d5[i + 1] = kanzi::byte(s5);
+                d6[i] = kanzi::byte(s6 >> 8);
+                d6[i + 1] = kanzi::byte(s6);
+                d7[i] = kanzi::byte(s7 >> 8);
+                d7[i + 1] = kanzi::byte(s7);
+                d8[i] = kanzi::byte(s8 >> 8);
+                d8[i + 1] = kanzi::byte(s8);
+                d9[i] = kanzi::byte(s9 >> 8);
+                d9[i + 1] = kanzi::byte(s9);
+                d10[i] = kanzi::byte(s10 >> 8);
+                d10[i + 1] = kanzi::byte(s10);
+                d11[i] = kanzi::byte(s11 >> 8);
+                d11[i + 1] = kanzi::byte(s11);
+                d12[i] = kanzi::byte(s12 >> 8);
+                d12[i + 1] = kanzi::byte(s12);
+                d13[i] = kanzi::byte(s13 >> 8);
+                d13[i + 1] = kanzi::byte(s13);
+                d14[i] = kanzi::byte(s14 >> 8);
+                d14[i + 1] = kanzi::byte(s14);
+                d15[i] = kanzi::byte(s15 >> 8);
+                d15[i + 1] = kanzi::byte(s15);
+                p0 = _data[p0];
+                p1 = _data[p1];
+                p2 = _data[p2];
+                p3 = _data[p3];
+                p4 = _data[p4];
+                p5 = _data[p5];
+                p6 = _data[p6];
+                p7 = _data[p7];
+                p8 = _data[p8];
+                p9 = _data[p9];
+                p10 = _data[p10];
+                p11 = _data[p11];
+                p12 = _data[p12];
+                p13 = _data[p13];
+                p14 = _data[p14];
+                p15 = _data[p15];
+            }
+            uint positions[16] = {p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15};
+            kanzi::byte* destinations[16] = {d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15};
+            for (int k = 0; k < 16; k++) {
+                const int length = min(_ckSize, _total - (c + k) * _ckSize);
+                uint p = positions[k];
+                int i = pairEnd;
+                for (; i + 1 < length; i += 2) {
+                    uint16 s;
+                    DECODE_BWT(p, s);
+                    destinations[k][i] = kanzi::byte(s >> 8);
+                    destinations[k][i + 1] = kanzi::byte(s);
+                    p = _data[p];
+                }
+                if (i < length) {
+                    uint16 s;
+                    DECODE_BWT(p, s);
+                    destinations[k][i] = kanzi::byte(s >> 8);
+                }
+            }
+            _start += 16 * _ckSize;
+        }
+    }
     if (_start + 7 * _ckSize <= _total) {
         for (; c + 8 <= _lastChunk; c += 8) {
             const int end = _start + _ckSize - 1;
@@ -864,8 +1377,9 @@ T InverseBiPSIv2Task<T>::run()
     for (; c < _lastChunk; c++) {
         const int end = min(_start + _ckSize, _total - 1);
         uint p = _primaryIndexes[c];
+        int i = _start + 1;
 
-        for (int i = _start + 1; i <= end; i += 2) {
+        for (; i < end; i += 2) {
             uint16 s = _fastBits[p >> shift];
 
             while (_buckets[s] <= p)
@@ -874,6 +1388,15 @@ T InverseBiPSIv2Task<T>::run()
             _dst[i - 1] = kanzi::byte(s >> 8);
             _dst[i] = kanzi::byte(s);
             p = _data[p];
+        }
+
+        if (i == end) {
+            uint16 s = _fastBits[p >> shift];
+
+            while (_buckets[s] <= p)
+                s++;
+
+            _dst[end - 1] = kanzi::byte(s >> 8);
         }
 
         _start = end;
