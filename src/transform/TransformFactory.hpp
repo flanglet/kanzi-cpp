@@ -350,6 +350,7 @@ namespace kanzi {
             return new UTFCodec(ctx);
 
         case PACK_TYPE:
+            ctx.putInt("packOnlyDNA", 0);
             return new AliasCodec(ctx);
 
         case DNA_TYPE:
