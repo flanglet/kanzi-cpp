@@ -40,19 +40,21 @@ uint64 compress1(kanzi::byte block[], uint length)
     memset(&block[0], 0, size_t(length));
     CompressedInputStream* cis = new CompressedInputStream(ios, 1);
 
-    while (true) {
-       cis->read((char*)block, length);
-
-       if (cis->gcount() != streamsize(length))
-          break;
-    }
+    cis->read((char*)block, length - 1);
+    const bool fullRead = cis->good() && (cis->gcount() == streamsize(length - 1));
+    char tail[2] = { 0 };
+    istream& shortRead = cis->read(tail, sizeof(tail));
+    const bool shortReadOk = !shortRead && cis->eof() && !cis->bad() && (cis->gcount() == 1);
+    block[length - 1] = kanzi::byte(tail[0]);
+    const bool repeatedReadOk = !cis->read(tail, sizeof(tail)) && (cis->gcount() == 0);
 
     cis->close();
     uint64 read = cis->getRead();
     delete cos;
     delete cis;
 
-    uint64 res = (memcmp(&buf[0], &block[0], length) != 0) ? 3 : read ^ written;
+    const bool match = memcmp(&buf[0], &block[0], length) == 0;
+    uint64 res = (fullRead && shortReadOk && repeatedReadOk && match) ? read ^ written : 3;
     delete[] buf;
     return res;
 }
@@ -156,9 +158,9 @@ uint64 compress4(kanzi::byte block[], uint length)
         cout << "Failure: no exception thrown in write after close" << endl;
         res = 1;
     }
-    catch (const ios_base::failure& e) {
+    catch (const IOException& e) {
         cout << "OK, Exception " << e.what() << endl;
-        res = 0;
+        res = ((e.error() == Error::ERR_WRITE_FILE) && cos->bad()) ? 0 : 1;
     }
 
     delete cos;
