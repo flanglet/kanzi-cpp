@@ -41,15 +41,51 @@ namespace kanzi {
 
    class ifstreambuf FINAL : public streambuf {
      public:
-       ifstreambuf(FILE* file) : _file(file) {
+       ifstreambuf(FILE* file) : _file(file), _buffer(BUF_SIZE) {
           // gptr() = egptr() initially forces underflow() on first read
-          setg(_buffer + 4, _buffer + 4, _buffer + 4);
+          setg(&_buffer[4], &_buffer[4], &_buffer[4]);
        }
 
-     private:
-       static const int BUF_SIZE = 1024 + 4;
-       FILE* _file;
-       char _buffer[BUF_SIZE];
+     protected:
+       // Override xsgetn to bypass the internal buffer on large reads, avoiding
+       // repeated underflow()/fread() calls and double copies (FILE -> _buffer -> dst).
+       virtual streamsize xsgetn(char* s, streamsize n) {
+           streamsize total = 0;
+
+           while (total < n) {
+               const streamsize avail = egptr() - gptr();
+
+               if (avail > 0) {
+                   const streamsize toCopy = (n - total < avail) ? (n - total) : avail;
+                   std::memcpy(s + total, gptr(), size_t(toCopy));
+                   gbump(int(toCopy));
+                   total += toCopy;
+
+                   if (total == n)
+                       return total;
+               }
+
+               const streamsize remaining = n - total;
+
+               // Large read: fread directly into caller buffer to avoid double copy
+               if (remaining >= streamsize(BUF_SIZE - 4)) {
+                   const size_t got = fread(s + total, 1, size_t(remaining), _file);
+
+                   if (got == 0)
+                       return total;
+
+                   const int putback = (got >= 4) ? 4 : int(got);
+                   std::memcpy(&_buffer[4 - putback], s + total + got - putback, size_t(putback));
+                   setg(&_buffer[4 - putback], &_buffer[4], &_buffer[4]);
+                   return total + streamsize(got);
+               }
+
+               if (underflow() == EOF)
+                   return total;
+           }
+
+           return total;
+       }
 
        virtual int_type underflow() {
            if (gptr() < egptr())
@@ -62,11 +98,11 @@ namespace kanzi {
 
            // Only move putback if > 0
            if (putback > 0) {
-               std::memmove(_buffer + (4 - putback), gptr() - putback, putback);
+               std::memmove(&_buffer[4 - putback], gptr() - putback, size_t(putback));
            }
 
            // Read new data
-           const int n = int(fread(_buffer + 4, 1, BUF_SIZE - 4, _file));
+           const int n = int(fread(&_buffer[4], 1, BUF_SIZE - 4, _file));
 
            if (n <= 0)
                return EOF;
@@ -75,9 +111,14 @@ namespace kanzi {
            //   eback = start of buffer (including putback area)
            //   gptr  = first new kanzi::byte
            //   egptr = end of new data
-           setg(_buffer + (4 - putback), _buffer + 4, _buffer + 4 + n);
+           setg(&_buffer[4 - putback], &_buffer[4], &_buffer[4 + n]);
            return traits_type::to_int_type(*gptr());
        }
+
+     private:
+       static const int BUF_SIZE = 65536 + 4;
+       FILE* _file;
+       std::vector<char> _buffer;
    };
 
    class FileInputStream FINAL : public istream
