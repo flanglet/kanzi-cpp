@@ -111,7 +111,7 @@ namespace kanzi {
            //   eback = start of buffer (including putback area)
            //   gptr  = first new kanzi::byte
            //   egptr = end of new data
-           setg(&_buffer[4 - putback], &_buffer[4], &_buffer[4 + n]);
+           setg(&_buffer[4 - putback], &_buffer[4], &_buffer[4] + n);
            return traits_type::to_int_type(*gptr());
        }
 
