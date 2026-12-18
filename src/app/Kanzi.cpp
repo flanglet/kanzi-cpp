@@ -52,7 +52,7 @@ static const int ARG_IDX_LEVEL = 9;
 //static const int ARG_IDX_FROM = 11;
 //static const int ARG_IDX_TO = 12;
 
-static const string KANZI_VERSION = "2.6.0";
+static const string KANZI_VERSION = "2.7.0-beta";
 static const string APP_HEADER = "Kanzi " + KANZI_VERSION + " (c) Frederic Langlet";
 static const string APP_SUB_HEADER = "Fast lossless data compressor.";
 static const string APP_USAGE = "Usage: kanzi [-c|-d|-y] [flags and files in any order]";
@@ -132,12 +132,12 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("        Providing this option forces entropy and transform.", true);
        log.println("        Defaults to level 3 if not provided.\n", true);
        log.println("        0 = NONE&NONE (store)", true);
-       log.println("        1 = LZX&NONE", true);
+       log.println("        1 = LZF&NONE", true);
        log.println("        2 = DNA+LZ&HUFFMAN", true);
        log.println("        3 = TEXT+UTF+PACK+MM+LZX&HUFFMAN", true);
        log.println("        4 = TEXT+UTF+EXE+PACK+MM+ROLZ&NONE", true);
-       log.println("        5 = TEXT+UTF+BWT+RANK+ZRLT&ANS0", true);
-       log.println("        6 = TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true);
+       log.println("        5 = LZP+TEXT+UTF+BWT+FRZRLT&ANS0", true);
+       log.println("        6 = LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true);
        log.println("        7 = LZP+TEXT+UTF+BWT+LZP&CM", true);
        log.println("        8 = EXE+RLT+TEXT+UTF+DNA&TPAQ", true);
        log.println("        9 = EXE+RLT+TEXT+UTF+DNA&TPAQX\n", true);
@@ -147,10 +147,10 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("        meaning higher compression levels could occasionally yield lower compression ratios.\n", true);
 
        log.println("   -e, --entropy=<codec>", true);
-       log.println("        Entropy codec [None|Huffman|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true);
+       log.println("        Entropy codec [None|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true);
        log.println("   -t, --transform=<codec>", true);
-       log.println("        Transform [None|BWT|BWTS|LZ|LZX|LZP|ROLZ|ROLZX|RLT|ZRLT]", true);
-       log.println("                  [MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK]", true);
+       log.println("        Transform [None|BWT|BWTS|LZ|LZX|LZF|LZP|LZPX|ROLZ|ROLZX|RLT|ZRLT]", true);
+       log.println("                  [FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK|DNA]", true);
        log.println("        EG: BWT+RANK or BWTS+MTFT\n", true);
        log.println("   -x, -x32, -x64, --checksum=<size>", true);
        log.println("        Enable block checksum (32 or 64 bits).", true);
@@ -221,15 +221,21 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("      removes redundancy in the data.\n", true);
        log.println("  LZX: Lempel Ziv Extra. Same as above with a bigger hash table and more", true);
        log.println("       match searches.\n", true);
+       log.println("  LZF: Lempel Ziv Fast. Greedy matching with one repeat distance, sparse", true);
+       log.println("       hash updates and a minimum reference distance of eight bytes.\n", true);
        log.println("  LZP: Lempel Ziv Prediction can be described as an LZ implementation with only", true);
        log.println("       one possible match (no offset is emitted).\n", true);
+       log.println("  LZPX: Lempel Ziv Prediction Extra. An LZP implementation using absent bytes to", true);
+       log.println("        encode match lengths.\n", true);
        log.println("  RLT: Run Length Transform is a simple transform that replaces runs of similar", true);
        log.println("       symbols with a compact representation.\n", true);
        log.println("  ZRLT: Zero Run Length Transform. Similar to RLT but only processes runs of 0.", true);
        log.println("        Usually used post BWT.\n", true);
+       log.println("  FRZRLT: Fused Rank Zero Length Transform. Combines rank promotion and ZRLT", true);
+       log.println("          in a single pass. Usually used post BWT.\n", true);
        log.println("  MTFT: Move-To-Front Transform is a transform that reduces entropy by assigning", true);
        log.println("        shorter symbols to recent data (like a LRU cache). Usually used post BWT.\n", true);
-       log.println("  RANK: Rank Transform is a transform that that reduces entropy by assigning shorter", true);
+       log.println("  RANK: Rank Transform is a transform that reduces entropy by assigning shorter", true);
        log.println("        symbols based on symbol frequency ranks. Usually used post BWT.\n", true);
        log.println("  EXE: a transform that reduces the entropy of executable files (X86 & ARM64)", true);
        log.println("       by replacing relative jump addresses with absolute ones.\n", true);
@@ -238,7 +244,7 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("  ROLZ: Reduced Offset Lempel Ziv is an implementation of LZ that replaces match offsets", true);
        log.println("        with indexes, creating a more compact output with slower decoding speeds.\n", true);
        log.println("  ROLZX: Extended ROLZ with more match searches and a more compact encoding.\n", true);
-       log.println("  SRT: Sorted Rank Transform is a transform that that reduces entropy by assigning", true);
+       log.println("  SRT: Sorted Rank Transform is a transform that reduces entropy by assigning", true);
        log.println("       shorter symbols based on symbol frequency ranks. Usually used post BWT.\n", true);
        log.println("  MM: Multimedia transform is a fast transform that removes redundancy in correlated", true);
        log.println("      channels in some multimedia files (EG. wav, pnm).\n", true);
@@ -247,12 +253,17 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("  DNA: same as PACK but triggered only when DNA data is detected.\n", true);
        log.println("", true);
        log.println("Entropy codecs\n", true);
-       log.println("  Huffman: a fast implementation of canonical Huffman. Both encoder and decoder", true);
-       log.println("           use code tables and multi-streams to improve performance.\n", true);
+       log.println("  Huffman0: a fast order 0 implementation of canonical Huffman. Both", true);
+       log.println("            encoder and decoder use code tables and multi-streams to", true);
+       log.println("            improve performance. 'Huffman' is an accepted alias.\n", true);
+       log.println("  Huffman1: an order 1 variant of canonical Huffman using 256 previous-byte", true);
+       log.println("            context models.\n", true);
        log.println("  RANGE: a fast implementation of a static range codec.\n", true);
-       log.println("  ANS: based on Range Asymmetric Numeral Systems by Jarek Duda (specifically", true);
-       log.println("       an implementation by Fabian Giesen). Works in a similar fashion to the Range", true);
-       log.println("       codec but uses only 1 state instead of 2, and encodes in reverse byte order.\n", true);
+       log.println("  ANS0: order 0 entropy codec based on Range Asymmetric Numeral Systems", true);
+       log.println("        by Jarek Duda (specifically an implementation by Fabian Giesen).", true);
+       log.println("        Encodes bytes in reverse order using four interleaved ANS states.", true);
+       log.println("        'ANS' is an accepted alias.\n", true);
+       log.println("  ANS1: an order 1 variant of ANS0 using 256 previous-byte context models.\n", true);
        log.println("  FPAQ: a binary arithmetic codec based on FPAQ1 by Matt Mahoney. Uses a simple", true);
        log.println("        adaptive order 0 predictor based on frequencies.\n", true);
        log.println("  CM: a binary arithmetic codec derived from BCM by Ilya Muravyov. Uses context", true);
@@ -433,7 +444,7 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
         // Extract verbosity, output and mode first
         if ((arg == "-c") || (arg.compare(0, 10, "--compress") == 0)) {
             if (mode != "") {
-                cerr << "Only one mode can be provided (already got '" << mode << "'" << endl;
+                cerr << "Only one mode can be provided (already got '" << mode << "')" << endl;
                 return Error::ERR_INVALID_PARAM;
             }
 
@@ -443,7 +454,7 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
 
         if ((arg == "-d") || (arg.compare(0, 12, "--decompress") == 0)) {
             if (mode != "") {
-                cerr << "Only one mode can be provided (already got '" << mode << "'" << endl;
+                cerr << "Only one mode can be provided (already got '" << mode << "')" << endl;
                 return Error::ERR_INVALID_PARAM;
             }
 
@@ -504,7 +515,10 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
 
     // Overwrite verbosity if the output goes to stdout
     if (outputName.length() == 0) {
-        if (inputName.length() == 0) {
+        string str = inputName;
+        transform(str.begin(), str.end(), str.begin(), safeToUpper);
+
+        if (str.empty() || (str == "STDIN")) {
             verbose = 0;
             verboseFlag = true;
         }
@@ -517,7 +531,11 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
            string str = outputName;
            transform(str.begin(), str.end(), str.begin(), safeToUpper);
 
+#ifndef _WIN32
+           if ((str == "STDOUT") || (outputName == "/dev/stdout")) {
+#else
            if (str == "STDOUT") {
+#endif
                verbose = 0;
                verboseFlag = true;
            }
@@ -726,7 +744,9 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
             }
             else {
                 if ((arg.length() >= 2) && (arg[0] == '.') && (arg[1] == PATH_SEPARATOR)) {
-                   arg = (arg.length() == 2) ? arg.substr(0, 1) : arg.substr(2);
+                   // Preserve the non-recursive spelling of the current directory.
+                   if ((arg.length() != 3) || (arg[2] != '.'))
+                       arg = (arg.length() == 2) ? arg.substr(0, 1) : arg.substr(2);
                 }
 
                 inputName = arg;
@@ -911,7 +931,7 @@ int processCommandLine(int argc, const char* argv[], Context& map, Printer& log)
                arg = arg.substr(7);
 
             if (tasks >= 0) {
-                string msg = (ctx == ARG_IDX_BLOCK) ? CMD_LINE_ARGS[ctx] : arg;
+                string msg = (ctx == ARG_IDX_JOBS) ? CMD_LINE_ARGS[ctx] : arg;
                 WARNING_OPT_DUPLICATE(msg, arg);
                 ctx = -1;
                 continue;
