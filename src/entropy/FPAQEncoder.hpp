@@ -2,7 +2,7 @@
 Copyright 2011-2026 Frederic Langlet
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
-you may obtain a copy of the License at
+You may obtain a copy of the License at
 
                 http://www.apache.org/licenses/LICENSE-2.0
 
@@ -17,8 +17,7 @@ limitations under the License.
 #ifndef knz_FPAQEncoder
 #define knz_FPAQEncoder
 
-#include <vector>
-
+#include "../Context.hpp"
 #include "../EntropyEncoder.hpp"
 #include "../Memory.hpp"
 #include "../SliceArray.hpp"
@@ -34,29 +33,27 @@ namespace kanzi
    private:
        static const uint64 TOP;
        static const uint64 MASK_0_24;
-       static const uint64 MASK_0_32;
+       static const uint64 MIN_RANGE;
        static const uint DEFAULT_CHUNK_SIZE;
        static const uint MAX_BLOCK_SIZE;
        static const int PSCALE;
 
-       uint64 _low;
-       uint64 _high;
        bool _disposed;
        OutputBitStream& _bitstream;
-       std::vector<byte> _buf;
-       uint _index;
-       uint16 _probs[4][256]; // probability of bit=1
+       SliceArray<byte> _sba0;
+       SliceArray<byte> _sba1;
+       SliceArray<byte> _sba2;
+       SliceArray<byte> _sba3;
+       uint16 _probs[4][4][256]; // probability of bit=1
 
-
-       static void encodeBit(int bit, uint16& prob, uint64& low, uint64& high,
-           uint& index, std::vector<byte>& buf);
+       static void ensureCapacity(SliceArray<byte>& sba, uint required, uint preserve);
 
        bool reset();
 
        void _dispose();
 
    public:
-       FPAQEncoder(OutputBitStream& bitstream);
+       FPAQEncoder(OutputBitStream& bitstream, Context* ctx = nullptr);
 
        ~FPAQEncoder();
 
@@ -65,45 +62,6 @@ namespace kanzi
        OutputBitStream& getBitStream() const { return _bitstream; }
 
        void dispose() { _dispose(); }
-
-       void flush();
    };
-
-
-   inline void FPAQEncoder::encodeBit(int bit, uint16& prob, uint64& low,
-       uint64& high, uint& index, std::vector<byte>& buf)
-   {
-       if (bit == 0) {
-           low += ((((high - low) >> 8) * uint64(prob)) >> 8) + 1;
-           prob -= uint16(prob >> 6);
-       }
-       else {
-           high = low + ((((high - low) >> 8) * uint64(prob)) >> 8);
-           prob -= uint16((prob - PSCALE + 64) >> 6);
-       }
-
-       if (((low ^ high) >> 24) == 0) {
-           if (size_t(index) + 4 > buf.size())
-               buf.resize(size_t(index) + 4);
-
-           BigEndian::writeInt32(&buf[index], int32(high >> 24));
-           index += 4;
-           low <<= 32;
-           high = (high << 32) | MASK_0_32;
-       }
-   }
-
-   inline void FPAQEncoder::flush()
-   {
-       // Reserve space for the four-byte range coder output.
-       if (size_t(_index) + 4 > _buf.size())
-           _buf.resize(size_t(_index) + 4);
-
-       BigEndian::writeInt32(&_buf[_index], int32(_high >> 24));
-       _index += 4;
-       _low <<= 32;
-       _high = (_high << 32) | MASK_0_32;
-   }
 }
 #endif
-

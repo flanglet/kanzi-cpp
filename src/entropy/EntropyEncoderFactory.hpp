@@ -78,7 +78,7 @@ namespace kanzi {
            return new RangeEncoder(obs);
 
        case FPAQ_TYPE:
-           return new FPAQEncoder(obs);
+           return new FPAQEncoder(obs, &ctx);
 
        case CM_TYPE:
            return new BinaryEntropyEncoder(obs, new CMPredictor(&ctx));

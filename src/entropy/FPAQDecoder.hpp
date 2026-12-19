@@ -2,7 +2,7 @@
 Copyright 2011-2026 Frederic Langlet
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
-you may obtain a copy of the License at
+You may obtain a copy of the License at
 
                 http://www.apache.org/licenses/LICENSE-2.0
 
@@ -17,8 +17,7 @@ limitations under the License.
 #ifndef knz_FPAQDecoder
 #define knz_FPAQDecoder
 
-#include <vector>
-
+#include "../Context.hpp"
 #include "../EntropyDecoder.hpp"
 #include "../Memory.hpp"
 #include "../SliceArray.hpp"
@@ -35,6 +34,7 @@ namespace kanzi
        static const uint64 TOP;
        static const uint64 MASK_0_56;
        static const uint64 MASK_0_32;
+       static const uint64 MIN_RANGE;
        static const uint DEFAULT_CHUNK_SIZE;
        static const uint MAX_BLOCK_SIZE;
        static const int PSCALE;
@@ -43,22 +43,22 @@ namespace kanzi
        uint64 _high;
        uint64 _current;
        InputBitStream& _bitstream;
-       std::vector<byte> _buf;
+       SliceArray<byte> _sba;
        uint _bufLimit;
        uint _index;
-       uint16 _probs[4][256]; // probability of bit=1
+       uint16 _probs[4][4][256]; // probability of bit=1
        uint16* _p; // pointer to current prob
        int _ctx; // previous bits
+       int _bsVersion;
+
+       void ensureCapacity(uint required);
 
        void _dispose() const {}
-
-       static void decodeBit(uint64& low, uint64& high, uint64& current,
-           uint16 p[], int& ctx, uint& index, const byte buf[], uint limit);
 
        bool reset();
 
    public:
-       FPAQDecoder(InputBitStream& bitstream);
+       FPAQDecoder(InputBitStream& bitstream, Context* ctx = nullptr);
 
        ~FPAQDecoder();
 
@@ -67,59 +67,6 @@ namespace kanzi
        InputBitStream& getBitStream() const { return _bitstream; }
 
        void dispose() { _dispose(); }
-
-       void read();
    };
-
-
-   inline void FPAQDecoder::decodeBit(uint64& low, uint64& high, uint64& current,
-       uint16 p[], int& ctx, uint& index, const byte buf[], uint limit)
-   {
-       const int prob = p[ctx];
-       const uint64 split = ((((high - low) >> 8) * uint64(prob)) >> 8) + low;
-
-       if (split >= current) {
-           high = split;
-           p[ctx] -= uint16((prob - PSCALE + 64) >> 6);
-           ctx += (ctx + 1);
-       }
-       else {
-           low = split + 1;
-           p[ctx] -= uint16(prob >> 6);
-           ctx += ctx;
-       }
-
-       // Renormalize the local range state after each bit.
-       if (((low ^ high) >> 24) == 0) {
-           low = (low << 32) & MASK_0_56;
-           high = ((high << 32) | MASK_0_32) & MASK_0_56;
-           current = (current << 32) & MASK_0_56;
-
-           if (index + 4 > limit) {
-               index = limit + 1;
-           }
-           else {
-               current |= uint64(BigEndian::readInt32(&buf[index])) & MASK_0_32;
-               index += 4;
-           }
-       }
-   }
-
-
-   inline void FPAQDecoder::read()
-   {
-       _low = (_low << 32) & MASK_0_56;
-       _high = ((_high << 32) | MASK_0_32) & MASK_0_56;
-
-       if (_index + 4 > _bufLimit) {
-           _current = (_current << 32) & MASK_0_56;
-           _index = _bufLimit + 1;
-           return;
-       }
-
-       const uint64 val = BigEndian::readInt32(&_buf[_index]) & MASK_0_32;
-       _current = ((_current << 32) | val) & MASK_0_56;
-       _index += 4;
-   }
 }
 #endif
