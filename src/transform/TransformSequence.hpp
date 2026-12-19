@@ -151,20 +151,26 @@ namespace kanzi {
            std::swap(in, out);
        }
 
+       bool res = true;
+
        if (in != &output) {
            if ((count > output._length - output._index) ||
                (count > in->_length - in->_index)) {
                _skipFlags = SKIP_MASK;
+               res = false;
            }
-           else {
+           else if (count > 0) {
                std::memmove(&output._array[output._index], &in->_array[in->_index], size_t(count));
            }
        }
 
-       input._index += blockSize;
-       output._index += count;
+       if (res == true) {
+           input._index += blockSize;
+           output._index += count;
+       }
+
        delete[] buffer._array;
-       return _skipFlags != SKIP_MASK;
+       return (res == true) && (_skipFlags != SKIP_MASK);
    }
 
    template <class T>
