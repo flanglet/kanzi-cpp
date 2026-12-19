@@ -33,9 +33,10 @@ limitations under the License.
 #include "../entropy/RangeDecoder.hpp"
 #include "../entropy/ANSRangeDecoder.hpp"
 #include "../entropy/BinaryEntropyDecoder.hpp"
+#include "../entropy/CMEntropyEncoder.hpp"
+#include "../entropy/CMEntropyDecoder.hpp"
 #include "../entropy/ExpGolombDecoder.hpp"
 #include "../entropy/FPAQDecoder.hpp"
-#include "../entropy/CMPredictor.hpp"
 #include "../entropy/TPAQPredictor.hpp"
 
 using namespace kanzi;
@@ -503,9 +504,6 @@ static Predictor* getPredictor(string type)
     if (type.compare("TPAQX") == 0)
         return new TPAQPredictor<true>();
 
-    if (type.compare("CM") == 0)
-        return new CMPredictor();
-
     return nullptr;
 }
 
@@ -532,11 +530,11 @@ static EntropyEncoder* getEncoder(string name, OutputBitStream& obs, Predictor* 
     if (name.compare("FPAQ") == 0)
         return new FPAQEncoder(obs);
 
+    if (name.compare("CM") == 0)
+        return new CMEntropyEncoder(obs);
+
     if (predictor != nullptr) {
        if (name.compare("TPAQ") == 0)
-           return new BinaryEntropyEncoder(obs, predictor, true);
-
-       if (name.compare("CM") == 0)
            return new BinaryEntropyEncoder(obs, predictor, true);
     }
 
@@ -564,11 +562,11 @@ static EntropyDecoder* getDecoder(string name, InputBitStream& ibs, Predictor* p
     if (name.compare("FPAQ") == 0)
         return new FPAQDecoder(ibs);
 
+    if (name.compare("CM") == 0)
+        return new CMEntropyDecoder(ibs);
+
     if (predictor != nullptr) {
         if (name.compare("TPAQ") == 0)
-            return new BinaryEntropyDecoder(ibs, predictor, true);
-
-        if (name.compare("CM") == 0)
             return new BinaryEntropyDecoder(ibs, predictor, true);
     }
 
@@ -927,6 +925,46 @@ int testBinaryEntropyBufferGrowth()
     return 0;
 }
 
+int testCMEntropyBufferGrowth()
+{
+    cout << endl
+         << "=== Buffer growth test for CM entropy codec ===" << endl;
+    const int size = 1 << 20;
+    vector<kanzi::byte> values(size, kanzi::byte(0));
+    vector<kanzi::byte> decoded(size, kanzi::byte(0xAA));
+    stringbuf buffer;
+    iostream ios(&buffer);
+    DefaultOutputBitStream obs(ios, 1 << 15);
+    CMEntropyEncoder encoder(obs);
+
+    if (encoder.encode(&values[0], 0, uint(values.size())) != size) {
+        cout << "Encoding error in buffer growth test" << endl;
+        return 1;
+    }
+
+    encoder.dispose();
+    obs.close();
+    ios.rdbuf()->pubseekpos(0);
+    DefaultInputBitStream ibs(ios, 1 << 15);
+    CMEntropyDecoder decoder(ibs);
+
+    if (decoder.decode(&decoded[0], 0, uint(decoded.size())) != size) {
+        cout << "Decoding error in buffer growth test" << endl;
+        return 1;
+    }
+
+    decoder.dispose();
+    ibs.close();
+
+    if (memcmp(&values[0], &decoded[0], values.size()) != 0) {
+        cout << "Mismatch in buffer growth test" << endl;
+        return 1;
+    }
+
+    cout << "Buffer growth test passed" << endl;
+    return 0;
+}
+
 #ifdef __GNUG__
 int main(int argc, const char* argv[])
 #else
@@ -938,6 +976,7 @@ int TestEntropyCodec_main(int argc, const char* argv[])
     try {
         res |= testExpGolombUnsignedRoundTrip();
         res |= testBinaryEntropyBufferGrowth();
+        res |= testCMEntropyBufferGrowth();
         res |= testBinaryPayloadBoundary();
         res |= testDeclaredPayloadConsumption();
         res |= testFPAQZeroDeclaredSize();

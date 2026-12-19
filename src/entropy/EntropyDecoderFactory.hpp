@@ -22,10 +22,10 @@ limitations under the License.
 #include "../Context.hpp"
 #include "ANSRangeDecoder.hpp"
 #include "BinaryEntropyDecoder.hpp"
+#include "CMEntropyDecoder.hpp"
 #include "HuffmanDecoder.hpp"
 #include "NullEntropyDecoder.hpp"
 #include "RangeDecoder.hpp"
-#include "CMPredictor.hpp"
 #include "FPAQDecoder.hpp"
 #include "TPAQPredictor.hpp"
 
@@ -83,7 +83,7 @@ namespace kanzi {
            return new FPAQDecoder(ibs, &ctx);
 
        case CM_TYPE:
-           return new BinaryEntropyDecoder(ibs, new CMPredictor(&ctx));
+           return new CMEntropyDecoder(ibs, &ctx);
 
        case TPAQ_TYPE:
            return new BinaryEntropyDecoder(ibs, new TPAQPredictor<false>(&ctx));
