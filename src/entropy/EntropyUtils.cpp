@@ -34,8 +34,8 @@ const int EntropyUtils::INCOMPRESSIBLE_THRESHOLD = 973; // 0.95*1024
 // length = alphabet array length up to 256
 int EntropyUtils::encodeAlphabet(OutputBitStream& obs, const uint alphabet[], int length, int count)
 {
-    // Alphabet length must be a power of 2 in [1..256]
-    if ((length <= 0) || (length > 256) || ((length & (length - 1)) != 0))
+    // Alphabet length must be 0 or a power of 2 up to 256
+    if ((length < 0) || (length > 256) || ((length & (length - 1)) != 0))
         return -1;
 
     if ((count < 0) || (count > length))

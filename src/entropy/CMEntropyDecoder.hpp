@@ -32,7 +32,6 @@ namespace kanzi {
        static const uint64 MASK_0_32 = 0x00000000FFFFFFFF;
        static const uint64 MIN_RANGE = 0x0000000001000000;
        static const uint MAX_BLOCK_SIZE = 1U << 30;
-       static const uint MAX_CHUNK_SIZE = 1U << 26;
 
        uint64 _low;
        uint64 _high;

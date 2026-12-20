@@ -31,7 +31,6 @@ namespace kanzi {
        static const uint64 MASK_0_24 = 0x0000000000FFFFFF;
        static const uint64 MIN_RANGE = 0x0000000001000000;
        static const uint MAX_BLOCK_SIZE = 1U << 30;
-       static const uint MAX_CHUNK_SIZE = 1U << 26;
 
        OutputBitStream& _bitstream;
        bool _disposed;

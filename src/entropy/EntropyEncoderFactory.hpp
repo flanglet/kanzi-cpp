@@ -155,7 +155,7 @@ namespace kanzi {
        if (name == "HUFFMAN1")
            return HUFFMAN1_TYPE;
 
-       if (name == "ANS0")
+       if ((name == "ANS") || (name == "ANS0"))
            return ANS0_TYPE;
 
        if (name == "ANS1")

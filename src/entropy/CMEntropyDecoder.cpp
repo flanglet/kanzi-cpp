@@ -151,10 +151,7 @@ int CMEntropyDecoder::decodeV7(byte block[], uint blkptr, uint count)
 {
     uint startChunk = blkptr;
     const uint end = blkptr + count;
-    uint length = max(count, 64u);
-
-    if (length >= MAX_CHUNK_SIZE)
-        length = (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+    const uint length = cmChunkLength(count);
 
     ensureCapacity(int(length + (length >> 3)));
 
@@ -223,10 +220,7 @@ int CMEntropyDecoder::decodeV8(byte block[], uint blkptr, uint count)
 {
     uint startChunk = blkptr;
     const uint end = blkptr + count;
-    uint length = max(count, 64u);
-
-    if (length >= MAX_CHUNK_SIZE)
-        length = (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+    const uint length = cmChunkLength(count);
 
     ensureCapacity(int(length + (length >> 3)));
 

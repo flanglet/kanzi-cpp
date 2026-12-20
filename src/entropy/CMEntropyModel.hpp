@@ -24,6 +24,18 @@ limitations under the License.
 namespace kanzi
 {
 
+   // Shared by CMEntropyEncoder and CMEntropyDecoder so chunk boundaries cannot diverge.
+   inline uint cmChunkLength(uint count)
+   {
+       const uint maxChunkSize = 1U << 26;
+       const uint length = (count > 64u) ? count : 64u;
+
+       if (length >= maxChunkSize)
+           return (length / 8 < maxChunkSize) ? (count >> 3) : (count >> 4);
+
+       return length;
+   }
+
    // Context mixing probability model shared by CMEntropyEncoder and CMEntropyDecoder.
    class CMEntropyModel {
    private:

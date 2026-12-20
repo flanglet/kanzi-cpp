@@ -67,10 +67,7 @@ int CMEntropyEncoder::encode(const byte block[], uint blkptr, uint count)
 
     uint startChunk = blkptr;
     const uint end = blkptr + count;
-    uint length = max(count, 64u);
-
-    if (length >= MAX_CHUNK_SIZE)
-        length = (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+    const uint length = cmChunkLength(count);
 
     const uint extra = max(length >> 3, min(length, uint(1 << 16)));
     ensureCapacity(int(min(uint64(length) + uint64(extra), uint64(0x7FFFFFFF))));
