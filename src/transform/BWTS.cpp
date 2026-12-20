@@ -27,53 +27,6 @@ using namespace std;
 const int BWTS::MAX_BLOCK_SIZE = 1024 * 1024 * 1024; // 1024 MB
 
 
-BWTS::BWTS(int jobs)
-{
-    _buffer1 = nullptr;
-    _buffer2 = nullptr;
-    _visited = nullptr;
-    _bufferSize1 = 0;
-    _bufferSize2 = 0;
-    _visitedSize = 0;
-
-#ifdef CONCURRENCY_ENABLED
-    _pool = nullptr;
-
-    if (jobs < 1)
-        throw invalid_argument("The number of jobs must be at least 1");
-#else
-    if (jobs != 1)
-        throw invalid_argument("The number of jobs is limited to 1 in this version");
-#endif
-
-    _jobs = jobs;
-}
-
-
-BWTS::BWTS(Context& ctx)
-{
-    _buffer1 = nullptr;
-    _buffer2 = nullptr;
-    _visited = nullptr;
-    _bufferSize1 = 0;
-    _bufferSize2 = 0;
-    _visitedSize = 0;
-    int jobs = ctx.getInt("jobs", 1);
-
-#ifdef CONCURRENCY_ENABLED
-    _pool = ctx.getPool(); // can be null
-
-    if (jobs < 1)
-        throw invalid_argument("The number of jobs must be at least 1");
-#else
-    if (jobs != 1)
-        throw invalid_argument("The number of jobs is limited to 1 in this version");
-#endif
-
-    _jobs = jobs;
-}
-
-
 bool BWTS::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
 {
     if (count == 0)
@@ -139,11 +92,7 @@ bool BWTS::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outp
     int* sa = _buffer1;
     int* isa = _buffer2;
 
-    if (_saAlgo.computeSuffixArray(src, sa, count, _jobs
-#ifdef CONCURRENCY_ENABLED
-        , _pool
-#endif
-    ) == false)
+    if (_saAlgo.computeSuffixArray(src, sa, count) == false)
         return false;
 
     for (int i = 0; i < count; i++)

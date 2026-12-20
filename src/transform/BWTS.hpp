@@ -44,19 +44,31 @@ namespace kanzi
        int _bufferSize1;
        int _bufferSize2;
        int _visitedSize;
-       int _jobs;
-#ifdef CONCURRENCY_ENABLED
-       ThreadPool* _pool;
-#endif
        DivSufSort _saAlgo;
 
        int moveLyndonWordHead(int sa[], int isa[], const byte data[],
                               int count, int start, int size, int rank) const;
 
    public:
-       BWTS(int jobs = 1);
+       BWTS()
+       {
+           _buffer1 = nullptr;
+           _buffer2 = nullptr;
+           _visited = nullptr;
+           _bufferSize1 = 0;
+           _bufferSize2 = 0;
+           _visitedSize = 0;
+       }
 
-       BWTS(Context& ctx);
+       BWTS(Context&)
+       {
+           _buffer1 = nullptr;
+           _buffer2 = nullptr;
+           _visited = nullptr;
+           _bufferSize1 = 0;
+           _bufferSize2 = 0;
+           _visitedSize = 0;
+       }
 
        ~BWTS()
        {
