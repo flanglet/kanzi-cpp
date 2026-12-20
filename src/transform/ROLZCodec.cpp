@@ -69,7 +69,7 @@ bool ROLZCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
     if (input._array == output._array)
         return false;
 
-    if (count > MAX_BLOCK_SIZE)
+    if ((count > input._length - input._index) || (count > MAX_BLOCK_SIZE))
         return false;
 
     return _delegate->forward(input, output, count);
@@ -89,7 +89,7 @@ bool ROLZCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
     if (input._array == output._array)
         return false;
 
-    if ((count < 5) || (input._index + count > input._length))
+    if ((count < 5) || (count > input._length - input._index))
         return false;
 
     if (count > MAX_BLOCK_SIZE)
@@ -924,7 +924,7 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
 End:
     if (success == true) {
         // A valid ROLZ block must leave exactly 4 raw tail bytes.
-        if ((output._index + 4 > output._length) || (count - srcIdx != 4)) {
+        if ((output._length - output._index < 4) || (count - srcIdx != 4)) {
            success = false;
         }
         else {
