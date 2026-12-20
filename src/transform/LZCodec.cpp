@@ -1828,6 +1828,7 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
     const byte* const iend = &src[count];
     byte* op = dst;
     byte* const oend = &dst[size];
+    byte* const oLimit = &oend[-TAIL];
     int repeat = 0;
 
     while (ip < iend) {
@@ -1868,14 +1869,15 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
 
             length += minMatch;
 
-            if (KANZI_UNLIKELY(length > oend - op - TAIL))
+            if (KANZI_UNLIKELY(length > oLimit - op))
                 return false;
+
+            const byte* ref = &op[-distance];
+            repeat = distance;
 
             // For matches up to 16 bytes, a fixed 16-byte copy is safe
             // when the mandatory literal tail still fits.
             if (length <= 16) {
-                const byte* ref = &op[-distance];
-
                 if (distance >= 16) {
                     KANZI_MEM_CP16(op, ref);
                 }
@@ -1885,12 +1887,10 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                 }
 
                 op = &op[length];
-                repeat = distance;
                 continue;
             }
 
             byte* const end = &op[length];
-            const byte* ref = &op[-distance];
 
             if (distance >= 16) {
                 do {
@@ -1908,7 +1908,6 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             }
 
             op = end;
-            repeat = distance;
         }
         else {
             // Literal tokens 0..46 encode lengths 1..47.
