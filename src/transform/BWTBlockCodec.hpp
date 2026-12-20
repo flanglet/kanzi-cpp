@@ -52,6 +52,9 @@ namespace kanzi {
    private:
        BWT* _pBWT;
        int _bsVersion;
+
+       BWTBlockCodec(const BWTBlockCodec&);
+       BWTBlockCodec& operator=(const BWTBlockCodec&);
    };
 }
 #endif

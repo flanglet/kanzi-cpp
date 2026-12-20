@@ -35,7 +35,10 @@ namespace kanzi {
 
    private:
        int _index; // last p, context
-       uint16* _data; // [NbCtx][33]:  p, context -> p
+       uint16* _data; // [NbCtx][65]:  p, context -> p
+
+       LinearAdaptiveProbMap(const LinearAdaptiveProbMap&);
+       LinearAdaptiveProbMap& operator=(const LinearAdaptiveProbMap&);
    };
 
    template <int RATE>
@@ -58,14 +61,22 @@ namespace kanzi {
 
    // Return improved prediction given current bit, prediction and context
    template <int RATE>
-   inline int LinearAdaptiveProbMap<RATE>::get(int bit, int pr, int ctx)
+   KANZI_ALWAYS_INLINE int LinearAdaptiveProbMap<RATE>::get(int bit, int pr, int ctx)
    {
        // Update probability based on error and learning rate
        const int g = -bit & 65528;
-       _data[_index] += (((g - int(_data[_index])) >> RATE) + bit);
-       _data[_index + 1] += (((g - int(_data[_index + 1])) >> RATE) + bit);
+       _data[_index] = uint16(int(_data[_index]) +
+           (((g - int(_data[_index])) >> RATE) + bit));
+       _data[_index + 1] = uint16(int(_data[_index + 1]) +
+           (((g - int(_data[_index + 1])) >> RATE) + bit));
 
-       // Find index: 65*ctx + quantized prediction in [0..64]
+       // Keep both interpolation entries within the current context.
+       if (pr < 0)
+           pr = 0;
+       else if (pr > 4095)
+           pr = 4095;
+
+       // Find index: 65*ctx + quantized prediction in [0..63]
        _index = (pr >> 6) + 65 * ctx;
 
        // Return interpolated probability. The table index advances every 64
@@ -77,24 +88,28 @@ namespace kanzi {
 
 
 
-   template <bool FAST, int RATE>
+   template <bool LOGIT, int RATE>
    class LogisticAdaptiveProbMap {
    public:
        LogisticAdaptiveProbMap(int n);
 
        ~LogisticAdaptiveProbMap() { delete[] _data; }
 
-       int get(int bit, int pr, int ctx);
+       int get(int bit, int prediction, int ctx);
 
    private:
+       int updateAndGet(int bit, int logit, int ctx);
        int _index; // last p, context
        uint16* _data; // [NbCtx][33]:  p, context -> p
+
+       LogisticAdaptiveProbMap(const LogisticAdaptiveProbMap&);
+       LogisticAdaptiveProbMap& operator=(const LogisticAdaptiveProbMap&);
    };
 
-   template <bool FAST, int RATE>
-   inline LogisticAdaptiveProbMap<FAST, RATE>::LogisticAdaptiveProbMap(int n)
+   template <bool LOGIT, int RATE>
+   inline LogisticAdaptiveProbMap<LOGIT, RATE>::LogisticAdaptiveProbMap(int n)
    {
-       const int mult = (FAST == false) ? 33 : 32;
+       const int mult = 33;
        _index = 0;
 
        const int size = (n == 0) ? mult : n * mult;
@@ -107,27 +122,34 @@ namespace kanzi {
            memcpy(&_data[i * mult], &_data[0], mult * sizeof(uint16));
    }
 
-   // Return improved prediction given current bit, prediction and context
-   template <bool FAST, int RATE>
-   inline int LogisticAdaptiveProbMap<FAST, RATE>::get(int bit, int pr, int ctx)
+   // Return improved prediction given the configured input type and context
+   template <bool LOGIT, int RATE>
+   KANZI_ALWAYS_INLINE int LogisticAdaptiveProbMap<LOGIT, RATE>::get(int bit, int prediction, int ctx)
    {
-       // Update probability based on error and learning rate
+       const int logit = (LOGIT == true) ? prediction : Global::stretch(prediction);
+       return updateAndGet(bit, logit, ctx);
+   }
+
+   template <bool LOGIT, int RATE>
+   KANZI_ALWAYS_INLINE int LogisticAdaptiveProbMap<LOGIT, RATE>::updateAndGet(int bit, int logit, int ctx)
+   {
+       // Update probability based on error and learning rate.
        const int g = -bit & 65528;
-       _data[_index] += (((g - int(_data[_index])) >> RATE) + bit);
+       _data[_index] = uint16(int(_data[_index]) +
+           (((g - int(_data[_index])) >> RATE) + bit));
+       _data[_index + 1] = uint16(int(_data[_index + 1]) +
+           (((g - int(_data[_index + 1])) >> RATE) + bit));
 
-       if (FAST == false) {
-           _data[_index + 1] += (((g - int(_data[_index + 1])) >> RATE) + bit);
-           pr = Global::stretch(pr);
-           _index = ((pr + 2048) >> 7) + 33 * ctx;
+       // Keep the interpolation interval within this context's 33 entries.
+       if (logit < -2047)
+           logit = -2047;
+       else if (logit > 2047)
+           logit = 2047;
 
-           // Return interpolated probabibility
-           const uint16 w = uint16(pr & 127);
-           return ((_data[_index] << 7) +
-                   (int(_data[_index + 1]) - int(_data[_index])) * int(w)) >> 11;
-       } else {
-           _index = ((Global::stretch(pr) + 2048) >> 7) + 32 * ctx;
-           return int(_data[_index]) >> 4;
-       }
+       const uint16 w = uint16(logit & 127);
+       _index = ((logit + 2048) >> 7) + 33 * ctx;
+       return ((_data[_index] << 7) +
+               (int(_data[_index + 1]) - int(_data[_index])) * int(w)) >> 11;
    }
 
 }
