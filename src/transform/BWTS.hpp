@@ -27,7 +27,9 @@ namespace kanzi
 
    // Bijective version of the Burrows-Wheeler Transform
    // The main advantage over the regular BWT is that there is no need for a primary
-   // index (hence the bijectivity). BWTS is about 10% slower than BWT.
+   // index (hence the bijectivity). Single-threaded forward is slightly slower than
+   // BWT; inverse is significantly slower because it follows a single LF cycle
+   // without primary indexes.
    // Forward transform based on the code at https://code.google.com/p/mk-bwts/
    // by Neal Burns and DivSufSort (port of libDivSufSort by Yuta Mori)
 
@@ -38,31 +40,29 @@ namespace kanzi
 
        int* _buffer1;
        int* _buffer2;
-       int _bufferSize;
+       uint64* _visited;
+       int _bufferSize1;
+       int _bufferSize2;
+       int _visitedSize;
+       int _jobs;
+#ifdef CONCURRENCY_ENABLED
+       ThreadPool* _pool;
+#endif
        DivSufSort _saAlgo;
 
        int moveLyndonWordHead(int sa[], int isa[], const byte data[],
                               int count, int start, int size, int rank) const;
 
    public:
-       BWTS()
-       {
-           _buffer1 = nullptr;
-           _buffer2 = nullptr;
-           _bufferSize = 0;
-       }
+       BWTS(int jobs = 1);
 
-       BWTS(Context&)
-       {
-           _buffer1 = nullptr;
-           _buffer2 = nullptr;
-           _bufferSize = 0;
-       }
+       BWTS(Context& ctx);
 
        ~BWTS()
        {
           if (_buffer1 != nullptr) delete[] _buffer1;
           if (_buffer2 != nullptr) delete[] _buffer2;
+          if (_visited != nullptr) delete[] _visited;
        }
 
        bool forward(SliceArray<byte>& input, SliceArray<byte>& output, int length);
