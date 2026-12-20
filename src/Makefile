@@ -235,6 +235,29 @@ testMalformedStream: $(LIB_OBJECTS) $(TEST_OBJ_DIR)/TestMalformedStream.o
 testCompressedStream: $(LIB_OBJECTS) $(TEST_OBJ_DIR)/TestCompressedStream.o
 	$(CXX) $^ -o ../bin/$@ $(LDFLAGS)
 
+# Run decoder correctness tests with ASan and UBSan in a separate build tree.
+SAN_DIR = $(OBJ_DIR_ROOT)/sanitize/$(OBJ_DIR_TAG)
+SAN_FLAGS = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+SAN_LIB = $(LIB_SOURCES:%.cpp=$(SAN_DIR)/%.o)
+SAN_TESTS = TestTransforms TestEntropyCodec TestMalformedStream
+SAN_BINS = $(addprefix $(SAN_DIR)/,$(SAN_TESTS))
+
+.PHONY: sanitize
+sanitize: $(SAN_BINS)
+	$(SAN_DIR)/TestTransforms -type=ALL -noperf
+	$(SAN_DIR)/TestEntropyCodec -type=ALL -noperf
+	$(SAN_DIR)/TestEntropyCodec -type=FPAQ -noperf
+	$(SAN_DIR)/TestMalformedStream
+
+$(SAN_BINS): $(SAN_DIR)/%: $(SAN_DIR)/test/%.o $(SAN_LIB)
+	$(CXX) $^ -o $@ $(SAN_FLAGS) $(filter-out -ltcmalloc_minimal,$(LDFLAGS))
+
+$(SAN_DIR)/%.o: %.cpp Makefile
+	@$(MKDIR)
+	$(CXX) $(filter-out -O3 -fomit-frame-pointer,$(CXXFLAGS)) $(SAN_FLAGS) -MMD -MP $< -o $@
+
+-include $(SAN_LIB:.o=.d) $(SAN_TESTS:%=$(SAN_DIR)/test/%.d)
+
 test: testAPI testBWT testTransforms testEntropyCodec testDefaultBitStream testFactories testLZF testMalformedStream testCompressedStream
 
 # Default executable target
