@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-#include "TPAQPredictor.hpp"
+#include "TPAQModel.hpp"
 
 using namespace kanzi;
 
@@ -21,40 +21,38 @@ const int TPAQMixer::BEGIN_LEARN_RATE = 60 << 7;
 const int TPAQMixer::END_LEARN_RATE = 11 << 7;
 
 template<>
-const int TPAQPredictor<true>::MAX_LENGTH = 88;
+const int TPAQModel<true>::MAX_LENGTH = 88;
 template<>
-const int TPAQPredictor<true>::BUFFER_SIZE = 64 * 1024 * 1024;
+const int TPAQModel<true>::BUFFER_SIZE = 64 * 1024 * 1024;
 template<>
-const int TPAQPredictor<true>::HASH_SIZE = 16 * 1024 * 1024;
+const int TPAQModel<true>::HASH_SIZE = 16 * 1024 * 1024;
 template<>
-const int TPAQPredictor<true>::HASH = 0x7FEB352D;
+const int TPAQModel<true>::HASH = 0x7FEB352D;
 template<>
-const uint TPAQPredictor<true>::MASK_80808080 = 0x80808080u;
+const uint TPAQModel<true>::MASK_80808080 = 0x80808080u;
 template<>
-const uint TPAQPredictor<true>::MASK_F0F0F000 = 0xF0F0F000u;
+const uint TPAQModel<true>::MASK_F0F0F000 = 0xF0F0F000u;
 template<>
-const uint TPAQPredictor<true>::MASK_4F4FFFFF = 0x4F4FFFFFu;
+const uint TPAQModel<true>::MASK_4F4FFFFF = 0x4F4FFFFFu;
 template<>
-const int TPAQPredictor<false>::MAX_LENGTH = 88;
+const int TPAQModel<false>::MAX_LENGTH = 88;
 template<>
-const int TPAQPredictor<false>::BUFFER_SIZE = 64 * 1024 * 1024;
+const int TPAQModel<false>::BUFFER_SIZE = 64 * 1024 * 1024;
 template<>
-const int TPAQPredictor<false>::HASH_SIZE = 16 * 1024 * 1024;
+const int TPAQModel<false>::HASH_SIZE = 16 * 1024 * 1024;
 template<>
-const int TPAQPredictor<false>::HASH = 0x7FEB352D;
+const int TPAQModel<false>::HASH = 0x7FEB352D;
 template<>
-const uint TPAQPredictor<false>::MASK_80808080 = 0x80808080u;
+const uint TPAQModel<false>::MASK_80808080 = 0x80808080u;
 template<>
-const uint TPAQPredictor<false>::MASK_F0F0F000 = 0xF0F0F000u;
+const uint TPAQModel<false>::MASK_F0F0F000 = 0xF0F0F000u;
 template<>
-const uint TPAQPredictor<false>::MASK_4F4FFFFF = 0x4F4FFFFFu;
+const uint TPAQModel<false>::MASK_4F4FFFFF = 0x4F4FFFFFu;
 
 
 TPAQMixer::TPAQMixer()
 {
-    _pr = 2048;
     _skew = 0;
     _w0 = _w1 = _w2 = _w3 = _w4 = _w5 = _w6 = _w7 = 32768;
-    _p0 = _p1 = _p2 = _p3 = _p4 = _p5 = _p6 = _p7 = 0;
     _learnRate = BEGIN_LEARN_RATE;
 }

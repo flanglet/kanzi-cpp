@@ -21,13 +21,12 @@ limitations under the License.
 #include "../util/strings.hpp"
 #include "../Context.hpp"
 #include "ANSRangeEncoder.hpp"
-#include "BinaryEntropyEncoder.hpp"
 #include "CMEntropyEncoder.hpp"
 #include "HuffmanEncoder.hpp"
 #include "NullEntropyEncoder.hpp"
 #include "RangeEncoder.hpp"
 #include "FPAQEncoder.hpp"
-#include "TPAQPredictor.hpp"
+#include "TPAQEncoder.hpp"
 
 
 namespace kanzi {
@@ -84,10 +83,12 @@ namespace kanzi {
            return new CMEntropyEncoder(obs, &ctx);
 
        case TPAQ_TYPE:
-           return new BinaryEntropyEncoder(obs, new TPAQPredictor<false>(&ctx));
+           return new TPAQEncoder<false>(obs, &ctx,
+               ctx.getInt("tpaqByteBypass", 1) != 0);
 
        case TPAQX_TYPE:
-           return new BinaryEntropyEncoder(obs, new TPAQPredictor<true>(&ctx));
+           return new TPAQEncoder<true>(obs, &ctx,
+               ctx.getInt("tpaqByteBypass", 0) != 0);
 
        case NONE_TYPE:
            return new NullEntropyEncoder(obs);

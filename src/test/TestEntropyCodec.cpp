@@ -22,7 +22,6 @@ limitations under the License.
 #include "../entropy/HuffmanEncoder.hpp"
 #include "../entropy/RangeEncoder.hpp"
 #include "../entropy/ANSRangeEncoder.hpp"
-#include "../entropy/BinaryEntropyEncoder.hpp"
 #include "../entropy/ExpGolombEncoder.hpp"
 #include "../entropy/FPAQEncoder.hpp"
 #include "../entropy/EntropyUtils.hpp"
@@ -32,18 +31,18 @@ limitations under the License.
 #include "../entropy/HuffmanDecoder.hpp"
 #include "../entropy/RangeDecoder.hpp"
 #include "../entropy/ANSRangeDecoder.hpp"
-#include "../entropy/BinaryEntropyDecoder.hpp"
 #include "../entropy/CMEntropyEncoder.hpp"
 #include "../entropy/CMEntropyDecoder.hpp"
 #include "../entropy/ExpGolombDecoder.hpp"
 #include "../entropy/FPAQDecoder.hpp"
-#include "../entropy/TPAQPredictor.hpp"
+#include "../entropy/TPAQEncoder.hpp"
+#include "../entropy/TPAQDecoder.hpp"
 
 using namespace kanzi;
 using namespace std;
 
-static EntropyEncoder* getEncoder(string name, OutputBitStream& obs, Predictor* predictor);
-static EntropyDecoder* getDecoder(string name, InputBitStream& ibs, Predictor* predictor);
+static EntropyEncoder* getEncoder(string name, OutputBitStream& obs);
+static EntropyDecoder* getDecoder(string name, InputBitStream& ibs);
 
 static void copyBits(InputBitStream& ibs, OutputBitStream& obs, uint64 count)
 {
@@ -61,7 +60,7 @@ static string encodeEntropyPayload(const string& name, const kanzi::byte block[]
     stringbuf encoded;
     iostream ios(&encoded);
     DefaultOutputBitStream obs(ios, 16384);
-    EntropyEncoder* ec = getEncoder(name, obs, NULL);
+    EntropyEncoder* ec = getEncoder(name, obs);
 
     if (ec == NULL)
         return "";
@@ -201,7 +200,7 @@ static bool malformedEntropyIsRejected(const string& name, const string& data, u
 {
     istringstream is(data);
     DefaultInputBitStream ibs(is, 16384);
-    EntropyDecoder* ed = getDecoder(name, ibs, NULL);
+    EntropyDecoder* ed = getDecoder(name, ibs);
 
     if (ed == NULL)
         return false;
@@ -483,32 +482,17 @@ static int testHuffmanOrder1()
     return 0;
 }
 
-class ConstantPredictor FINAL : public Predictor
+static EntropyEncoder* getEncoder(string name, OutputBitStream& obs)
 {
-public:
-    explicit ConstantPredictor(int value) : _value(value) {}
+    if (name.compare("CM") == 0)
+        return new CMEntropyEncoder(obs);
 
-    void update(int) {}
+    if (name.compare("TPAQ") == 0)
+        return new TPAQEncoder<false>(obs);
 
-    int get() { return _value; }
+    if (name.compare("TPAQX") == 0)
+        return new TPAQEncoder<true>(obs);
 
-private:
-    int _value;
-};
-
-static Predictor* getPredictor(string type)
-{
-    if (type.compare("TPAQ") == 0)
-        return new TPAQPredictor<false>();
-
-    if (type.compare("TPAQX") == 0)
-        return new TPAQPredictor<true>();
-
-    return nullptr;
-}
-
-static EntropyEncoder* getEncoder(string name, OutputBitStream& obs, Predictor* predictor)
-{
     if ((name.compare("HUFFMAN") == 0) || (name.compare("HUFFMAN0") == 0))
         return new HuffmanEncoder(obs, 0);
 
@@ -530,20 +514,21 @@ static EntropyEncoder* getEncoder(string name, OutputBitStream& obs, Predictor* 
     if (name.compare("FPAQ") == 0)
         return new FPAQEncoder(obs);
 
-    if (name.compare("CM") == 0)
-        return new CMEntropyEncoder(obs);
-
-    if (predictor != nullptr) {
-       if (name.compare("TPAQ") == 0)
-           return new BinaryEntropyEncoder(obs, predictor, true);
-    }
-
     cout << "No such entropy encoder: " << name << endl;
     return nullptr;
 }
 
-static EntropyDecoder* getDecoder(string name, InputBitStream& ibs, Predictor* predictor)
+static EntropyDecoder* getDecoder(string name, InputBitStream& ibs)
 {
+    if (name.compare("CM") == 0)
+        return new CMEntropyDecoder(ibs);
+
+    if (name.compare("TPAQ") == 0)
+        return new TPAQDecoder<false>(ibs);
+
+    if (name.compare("TPAQX") == 0)
+        return new TPAQDecoder<true>(ibs);
+
     if ((name.compare("HUFFMAN") == 0) || (name.compare("HUFFMAN0") == 0))
         return new HuffmanDecoder(ibs, 0);
 
@@ -562,65 +547,11 @@ static EntropyDecoder* getDecoder(string name, InputBitStream& ibs, Predictor* p
     if (name.compare("FPAQ") == 0)
         return new FPAQDecoder(ibs);
 
-    if (name.compare("CM") == 0)
-        return new CMEntropyDecoder(ibs);
-
-    if (predictor != nullptr) {
-        if (name.compare("TPAQ") == 0)
-            return new BinaryEntropyDecoder(ibs, predictor, true);
-    }
-
     if (name.compare("EXPGOLOMB") == 0)
         return new ExpGolombDecoder(ibs);
 
     cout << "No such entropy decoder: " << name << endl;
     return nullptr;
-}
-
-static int testBinaryPayloadBoundary()
-{
-    cout << endl
-         << "=== Binary entropy payload boundary test ===" << endl;
-    const uint size = 1 << 16;
-    vector<kanzi::byte> values(size, kanzi::byte(0));
-    stringbuf buffer;
-    iostream ios(&buffer);
-    DefaultOutputBitStream obs(ios, 16384);
-    BinaryEntropyEncoder encoder(obs, new ConstantPredictor(4095), true);
-
-    if (encoder.encode(&values[0], 0, size) != int(size))
-        return 1;
-
-    encoder.dispose();
-    obs.close();
-    const string mutated = zeroFPAQDeclaredSize(buffer.str());
-
-    if (mutated.empty())
-        return 2;
-
-    istringstream is(mutated);
-    DefaultInputBitStream ibs(is, 16384);
-    BinaryEntropyDecoder decoder(ibs, new ConstantPredictor(4095), true);
-    vector<kanzi::byte> decoded(size, kanzi::byte(0));
-    bool accepted = false;
-
-    try {
-        accepted = decoder.decode(&decoded[0], 0, size) == int(size);
-    }
-    catch (const exception&) {
-        // Expected: the first four-byte refill crosses the declared boundary.
-    }
-
-    decoder.dispose();
-    ibs.close();
-
-    if (accepted) {
-        cout << "Malformed binary entropy payload was accepted" << endl;
-        return 3;
-    }
-
-    cout << "Binary entropy payload boundary test passed" << endl;
-    return 0;
 }
 
 int testEntropyCodecCorrectness(const string& name)
@@ -690,7 +621,7 @@ int testEntropyCodecCorrectness(const string& name)
         DebugOutputBitStream dbgobs(obs);
         dbgobs.showByte(true);
 
-        EntropyEncoder* ec = getEncoder(name, dbgobs, getPredictor(name));
+        EntropyEncoder* ec = getEncoder(name, dbgobs);
 
         if (ec == nullptr)
            return 1;
@@ -702,7 +633,7 @@ int testEntropyCodecCorrectness(const string& name)
         ios.rdbuf()->pubseekpos(0);
 
         DefaultInputBitStream ibs(ios);
-        EntropyDecoder* ed = getDecoder(name, ibs, getPredictor(name));
+        EntropyDecoder* ed = getDecoder(name, ibs);
 
         if (ed == nullptr)
            return 1;
@@ -820,7 +751,7 @@ int testEntropyCodecSpeed(const string& name)
             stringbuf buffer;
             iostream ios(&buffer);
             DefaultOutputBitStream obs(ios, 16384);
-            EntropyEncoder* ec = getEncoder(name, obs, getPredictor(name));
+            EntropyEncoder* ec = getEncoder(name, obs);
 
             if (ec == nullptr)
                  return 1;
@@ -842,7 +773,7 @@ int testEntropyCodecSpeed(const string& name)
             // Decode
             ios.rdbuf()->pubseekpos(0);
             DefaultInputBitStream ibs(ios, 16384);
-            EntropyDecoder* ed = getDecoder(name, ibs, getPredictor(name));
+            EntropyDecoder* ed = getDecoder(name, ibs);
 
             if (ed == nullptr)
                  return 1;
@@ -883,46 +814,6 @@ int testEntropyCodecSpeed(const string& name)
     }
 
     return res;
-}
-
-int testBinaryEntropyBufferGrowth()
-{
-    cout << endl
-         << "=== Buffer growth test for binary entropy codec ===" << endl;
-    const int size = 1 << 20;
-    vector<kanzi::byte> values(size, kanzi::byte(0));
-    vector<kanzi::byte> decoded(size, kanzi::byte(0xAA));
-    stringbuf buffer;
-    iostream ios(&buffer);
-    DefaultOutputBitStream obs(ios, 1 << 15);
-    BinaryEntropyEncoder encoder(obs, new ConstantPredictor(4095), true);
-
-    if (encoder.encode(&values[0], 0, uint(values.size())) != size) {
-        cout << "Encoding error in buffer growth test" << endl;
-        return 1;
-    }
-
-    encoder.dispose();
-    obs.close();
-    ios.rdbuf()->pubseekpos(0);
-    DefaultInputBitStream ibs(ios, 1 << 15);
-    BinaryEntropyDecoder decoder(ibs, new ConstantPredictor(4095), true);
-
-    if (decoder.decode(&decoded[0], 0, uint(decoded.size())) != size) {
-        cout << "Decoding error in buffer growth test" << endl;
-        return 1;
-    }
-
-    decoder.dispose();
-    ibs.close();
-
-    if (memcmp(&values[0], &decoded[0], values.size()) != 0) {
-        cout << "Mismatch in buffer growth test" << endl;
-        return 1;
-    }
-
-    cout << "Buffer growth test passed" << endl;
-    return 0;
 }
 
 int testCMEntropyBufferGrowth()
@@ -975,9 +866,7 @@ int TestEntropyCodec_main(int argc, const char* argv[])
 
     try {
         res |= testExpGolombUnsignedRoundTrip();
-        res |= testBinaryEntropyBufferGrowth();
         res |= testCMEntropyBufferGrowth();
-        res |= testBinaryPayloadBoundary();
         res |= testDeclaredPayloadConsumption();
         res |= testFPAQZeroDeclaredSize();
         res |= testANS1MissingContext();

@@ -151,8 +151,8 @@
     <ClInclude Include="..\src\entropy\AdaptiveProbMap.hpp" />
     <ClInclude Include="..\src\entropy\ANSRangeDecoder.hpp" />
     <ClInclude Include="..\src\entropy\ANSRangeEncoder.hpp" />
-    <ClInclude Include="..\src\entropy\BinaryEntropyDecoder.hpp" />
-    <ClInclude Include="..\src\entropy\BinaryEntropyEncoder.hpp" />
+    <ClInclude Include="..\src\entropy\TPAQDecoder.hpp" />
+    <ClInclude Include="..\src\entropy\TPAQEncoder.hpp" />
     <ClInclude Include="..\src\entropy\CMPredictor.hpp" />
     <ClInclude Include="..\src\entropy\EntropyCodecFactory.hpp" />
     <ClInclude Include="..\src\entropy\EntropyUtils.hpp" />
@@ -167,7 +167,7 @@
     <ClInclude Include="..\src\entropy\NullEntropyEncoder.hpp" />
     <ClInclude Include="..\src\entropy\RangeDecoder.hpp" />
     <ClInclude Include="..\src\entropy\RangeEncoder.hpp" />
-    <ClInclude Include="..\src\entropy\TPAQPredictor.hpp" />
+    <ClInclude Include="..\src\entropy\TPAQModel.hpp" />
     <ClInclude Include="..\src\Error.hpp" />
     <ClInclude Include="..\src\Event.hpp" />
     <ClInclude Include="..\src\Global.hpp" />
@@ -184,7 +184,6 @@
     <ClInclude Include="..\src\NullPointerException.hpp" />
     <ClInclude Include="..\src\OutputBitStream.hpp" />
     <ClInclude Include="..\src\OutputStream.hpp" />
-    <ClInclude Include="..\src\Predictor.hpp" />
     <ClInclude Include="..\src\SliceArray.hpp" />
     <ClInclude Include="..\src\Transform.hpp" />
     <ClInclude Include="..\src\transform\AliasCodec.hpp" />
@@ -222,8 +221,8 @@
     <ClCompile Include="..\src\bitstream\DefaultOutputBitStream.cpp" />
     <ClCompile Include="..\src\entropy\ANSRangeDecoder.cpp" />
     <ClCompile Include="..\src\entropy\ANSRangeEncoder.cpp" />
-    <ClCompile Include="..\src\entropy\BinaryEntropyDecoder.cpp" />
-    <ClCompile Include="..\src\entropy\BinaryEntropyEncoder.cpp" />
+    <ClCompile Include="..\src\entropy\TPAQDecoder.cpp" />
+    <ClCompile Include="..\src\entropy\TPAQEncoder.cpp" />
     <ClCompile Include="..\src\entropy\CMPredictor.cpp" />
     <ClCompile Include="..\src\entropy\EntropyUtils.cpp" />
     <ClCompile Include="..\src\entropy\ExpGolombDecoder.cpp" />
@@ -235,7 +234,7 @@
     <ClCompile Include="..\src\entropy\HuffmanEncoder.cpp" />
     <ClCompile Include="..\src\entropy\RangeDecoder.cpp" />
     <ClCompile Include="..\src\entropy\RangeEncoder.cpp" />
-    <ClCompile Include="..\src\entropy\TPAQPredictor.cpp" />
+    <ClCompile Include="..\src\entropy\TPAQModel.cpp" />
     <ClCompile Include="..\src\Event.cpp" />
     <ClCompile Include="..\src\Global.cpp" />
     <ClCompile Include="..\src\io\CompressedInputStream.cpp" />

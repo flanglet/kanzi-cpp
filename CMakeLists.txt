@@ -81,7 +81,7 @@ set(LIB_COMMON_SOURCES
     ${SRC_DIR}/util/WallTimer.cpp
     ${SRC_DIR}/entropy/EntropyUtils.cpp
     ${SRC_DIR}/entropy/HuffmanCommon.cpp
-    ${SRC_DIR}/entropy/TPAQPredictor.cpp
+    ${SRC_DIR}/entropy/TPAQModel.cpp
     ${SRC_DIR}/transform/AliasCodec.cpp
     ${SRC_DIR}/transform/BWT.cpp
     ${SRC_DIR}/transform/BWTS.cpp
@@ -106,8 +106,8 @@ set(LIB_COMP_SOURCES
     ${SRC_DIR}/bitstream/DefaultOutputBitStream.cpp
     ${SRC_DIR}/io/CompressedOutputStream.cpp
     ${SRC_DIR}/entropy/ANSRangeEncoder.cpp
-    ${SRC_DIR}/entropy/BinaryEntropyEncoder.cpp
     ${SRC_DIR}/entropy/CMEntropyEncoder.cpp
+    ${SRC_DIR}/entropy/TPAQEncoder.cpp
     ${SRC_DIR}/entropy/ExpGolombEncoder.cpp
     ${SRC_DIR}/entropy/FPAQEncoder.cpp
     ${SRC_DIR}/entropy/HuffmanEncoder.cpp
@@ -120,8 +120,8 @@ set(LIB_DECOMP_SOURCES
     ${SRC_DIR}/bitstream/DefaultInputBitStream.cpp
     ${SRC_DIR}/io/CompressedInputStream.cpp
     ${SRC_DIR}/entropy/ANSRangeDecoder.cpp
-    ${SRC_DIR}/entropy/BinaryEntropyDecoder.cpp
     ${SRC_DIR}/entropy/CMEntropyDecoder.cpp
+    ${SRC_DIR}/entropy/TPAQDecoder.cpp
     ${SRC_DIR}/entropy/ExpGolombDecoder.cpp
     ${SRC_DIR}/entropy/FPAQDecoder.cpp
     ${SRC_DIR}/entropy/HuffmanDecoder.cpp

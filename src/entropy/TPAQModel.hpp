@@ -14,13 +14,13 @@ limitations under the License.
 */
 
 #pragma once
-#ifndef knz_TPAQPredictor
-#define knz_TPAQPredictor
+#ifndef knz_TPAQModel
+#define knz_TPAQModel
 
+#include <algorithm>
 #include <cstring>
 #include "../Context.hpp"
 #include "../Global.hpp"
-#include "../Predictor.hpp"
 #include "../Memory.hpp"
 #include "AdaptiveProbMap.hpp"
 
@@ -28,74 +28,116 @@ limitations under the License.
 namespace kanzi
 {
 
-   // TPAQ predictor
+   // Shared by TPAQEncoder and TPAQDecoder so chunk boundaries cannot diverge.
+   inline uint tpaqChunkLength(uint count)
+   {
+       const uint maxChunkSize = 1u << 26;
+       const uint length = std::max(count, 64u);
+
+       if (length >= maxChunkSize)
+           return (length / 8 < maxChunkSize) ? (count >> 3) : (count >> 4);
+
+       return length;
+   }
+
+   // Non-virtual TPAQ model state embedded in the specialized entropy codec.
    // Initially based on Tangelo 2.4 (by Jan Ondrus).
    // PAQ8 is written by Matt Mahoney.
    // See http://encode.su/threads/1738-TANGELO-new-compressor-(derived-from-PAQ8-FP8)
 
    // Mixer combines models using neural networks with 8 inputs.
+   // Per-bit scratch inputs/outputs live on TPAQModel to keep each mixer at 40 bytes.
    class TPAQMixer
    {
    public:
       TPAQMixer();
 
-      ~TPAQMixer() { }
+       bool update(int bit, bool useDeadband, int pr,
+                   int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7);
 
-       void update(int bit);
-
-       int get(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7);
+       int get(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int& logitOut) const;
 
    private:
        static const int BEGIN_LEARN_RATE;
        static const int END_LEARN_RATE;
 
        int _w0, _w1, _w2, _w3, _w4, _w5, _w6, _w7;
-       int _p0, _p1, _p2, _p3, _p4, _p5, _p6, _p7;
-       int _pr;
        int _skew;
        int _learnRate;
    };
 
 
    template <bool T>
-   class TPAQPredictor FINAL : public Predictor
+   class TPAQModel
    {
    public:
-       TPAQPredictor(Context* ctx = nullptr);
+       TPAQModel(Context* ctx = nullptr);
 
-       ~TPAQPredictor();
+       ~TPAQModel();
 
        void update(int bit);
+       void updateLastBit(int bit);
+       void preparePrediction();
+       void skipByte(int value);
+       int prediction() const { return _pr; }
 
-       // Return the split value representing the probability of 1 in the [0..4095] range.
-       int get() { return _pr; }
+       int getByteBypassProbability(int& value);
+       bool updateByteBypass(int value);
+
 
    private:
+       void releaseBuffers();
+
        static const int MAX_LENGTH;
        static const int BUFFER_SIZE;
        static const int HASH_SIZE;
        static const int HASH;
+       static const uint HASH_TAG = 0x9E3779B1u;
        static const uint MASK_80808080;
        static const uint MASK_F0F0F000;
        static const uint MASK_4F4FFFFF;
 
        #define SSE0_RATE(T) ((T == true) ? 6 : 7)
 
+   protected:
        int _pr; // next predicted value (0-4095)
+
+   private:
        uint _c0; // bitwise context: last 0-7 bits with a leading 1 (1-255)
        uint _c4; // last 4 whole bytes, last is in low 8 bits
        uint _c8; // last 8 to 4 whole bytes, last is in low 8 bits
        int _bpos; // number of bits in c0 (0-7)
        int _pos;
        int _binCount;
+
+   protected:
        int _matchLen;
+
+   private:
        int _matchPos;
        int _matchVal;
        uint _hash;
-       LogisticAdaptiveProbMap<false, SSE0_RATE(T)> _sse0;
-       LogisticAdaptiveProbMap<false, 7> _sse1;
+       int _minBypassLength;
+       int _minBypassProbability;
+       int _expectedByte;
+       uint _pairIndex;
+       uint _confidenceIndex;
+       bool _watchMatch;
+
+   protected:
+       bool _attempted;
+
+   private:
+       uint8* _byteStates;
+       uint8* _confidenceStates;
+       uint32 _byteProbs[256];
+       uint32 _confidenceProbs[256];
+       int _bsVersion;
+       LogisticAdaptiveProbMap<true, SSE0_RATE(T)> _sse0;
+       LogisticAdaptiveProbMap<true, 7> _sse1;
        TPAQMixer* _mixers;
        TPAQMixer* _mixer; // current mixer
+       bool _useDeadband; // Version 8+ model behavior; version 7 keeps legacy updates and contexts.
        byte* _buffer;
        int* _hashes; // hash table(context, buffer position)
        uint8* _bigStatesMap;// hash table(context, prediction)
@@ -105,6 +147,7 @@ namespace kanzi
        uint _mixersMask;
        uint _hashMask;
        uint _bufferMask;
+       bool _useHashTag;
        uint8* _cp0; // context pointers
        uint8* _cp1;
        uint8* _cp2;
@@ -120,8 +163,6 @@ namespace kanzi
        int _ctx5;
        int _ctx6;
 
-       int hash(uint x, uint y) const;
-
        int createContext(uint ctxId, uint cx) const;
 
        int getMatchContextPred();
@@ -129,48 +170,61 @@ namespace kanzi
        void findMatch();
 
        bool reset();
+       void advanceByte(int value);
+       void prepareBytePrediction();
+       template<bool UPDATE> void computePrediction(int bit);
+       bool _pendingPrediction, _pendingCp6;
+       int _pendingCp6Bit;
+
+   protected:
+       int _contextMatchLen;
+
+   private:
+       int _pendingSseBit;
+       int _mp0, _mp1, _mp2, _mp3, _mp4, _mp5, _mp6, _mp7;
+       int _mpr;
+       int _mlogit;
+
   };
 
 
    // Adjust weights to minimize coding cost of last prediction
-   inline void TPAQMixer::update(int bit)
+   KANZI_ALWAYS_INLINE bool TPAQMixer::update(int bit, bool useDeadband, int pr,
+                                 int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7)
    {
-       const int err = (((bit << 12) - _pr) * _learnRate) >> 10;
+       const int error = (bit << 12) - pr;
+
+       if ((useDeadband == true) && (error >= -64) && (error <= 64))
+           return false;
+
+       const int err = (error * _learnRate) >> 10;
 
        if (err == 0)
-           return;
+           return true;
 
        // Quickly decaying learn rate
        _learnRate -= (uint32(END_LEARN_RATE - _learnRate) >> 31);
        _skew += err;
 
        // Train Neural Network: update weights
-       _w0 += ((_p0 * err + 0) >> 12);
-       _w1 += ((_p1 * err + 0) >> 12);
-       _w2 += ((_p2 * err + 0) >> 12);
-       _w3 += ((_p3 * err + 0) >> 12);
-       _w4 += ((_p4 * err + 0) >> 12);
-       _w5 += ((_p5 * err + 0) >> 12);
-       _w6 += ((_p6 * err + 0) >> 12);
-       _w7 += ((_p7 * err + 0) >> 12);
+       _w0 += ((p0 * err) >> 12);
+       _w1 += ((p1 * err) >> 12);
+       _w2 += ((p2 * err) >> 12);
+       _w3 += ((p3 * err) >> 12);
+       _w4 += ((p4 * err) >> 12);
+       _w5 += ((p5 * err) >> 12);
+       _w6 += ((p6 * err) >> 12);
+       _w7 += ((p7 * err) >> 12);
+       return true;
    }
 
-   inline int TPAQMixer::get(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7)
+   KANZI_ALWAYS_INLINE int TPAQMixer::get(int p0, int p1, int p2, int p3, int p4, int p5, int p6, int p7, int& logitOut) const
    {
-       _p0 = p0;
-       _p1 = p1;
-       _p2 = p2;
-       _p3 = p3;
-       _p4 = p4;
-       _p5 = p5;
-       _p6 = p6;
-       _p7 = p7;
-
        // Neural Network dot product (sum weights*inputs)
-       _pr = Global::squash(((p0 * _w0) + (p1 * _w1) + (p2 * _w2) + (p3 * _w3) +
-                             (p4 * _w4) + (p5 * _w5) + (p6 * _w6) + (p7 * _w7) +
-                             _skew + 65536) >> 17);
-       return _pr;
+       logitOut = ((p0 * _w0) + (p1 * _w1) + (p2 * _w2) + (p3 * _w3) +
+                   (p4 * _w4) + (p5 * _w5) + (p6 * _w6) + (p7 * _w7) +
+                   _skew + 65536) >> 17;
+       return Global::squash(logitOut);
    }
 
 
@@ -295,21 +349,32 @@ namespace kanzi
 
 
    template <bool T>
-   TPAQPredictor<T>::TPAQPredictor(Context* ctx)
-       : _sse0(256)
-       , _sse1((T == true) ? 65536 : 256)
+   TPAQModel<T>::TPAQModel(Context* ctx)
+       : _minBypassLength((ctx == nullptr) ? 6 : ctx->getInt("tpaqBypassMinLength", 6))
+       , _minBypassProbability((ctx == nullptr) ? 3900 : ctx->getInt("tpaqBypassMinProbability", 3900))
+       , _expectedByte(0)
+       , _pairIndex(0)
+       , _confidenceIndex(0)
+       , _watchMatch(false)
+       , _attempted(false)
+       , _byteStates(nullptr)
+       , _confidenceStates(nullptr)
+       , _bsVersion((ctx == nullptr) ? 8 : ctx->getInt("bsVersion", 8))
+       , _sse0(256)
+       , _sse1((T == true) ? ((_bsVersion >= 8) ? 262144 : 65536) : 256)
+       , _useDeadband(_bsVersion >= 8)
    {
        uint statesSize = 1 << 28;
        uint mixersSize = 1 << 12;
        uint hashSize = HASH_SIZE;
        uint extraMem = (T == true) ? 1 : 0;
        uint bufferSize = BUFFER_SIZE;
-       uint bsVersion = 7;
+       int blockSizeForTag = 0;
 
        if (ctx != nullptr) {
            // Block size requested by the user
            // The user can request a big block size to force more states
-           const int rbsz = ctx->getInt("blockSize", 32768);
+           const int rbsz = (std::max)(ctx->getInt("blockSize", 32768), 64);
 
            if (rbsz >= 64 * 1024 * 1024)
                statesSize = 1 << 28;
@@ -323,7 +388,8 @@ namespace kanzi
            // Actual size of the current block
            // Too many mixers hurts compression for small blocks.
            // Too few mixers hurts compression for big blocks.
-           const int absz = ctx->getInt("size", rbsz);
+           const int absz = (std::max)(ctx->getInt("size", rbsz), 64);
+           blockSizeForTag = absz;
 
            if (absz >= 32 * 1024 * 1024)
                mixersSize = 1 << 16;
@@ -339,40 +405,69 @@ namespace kanzi
            bufferSize = rbsz < BUFFER_SIZE ? rbsz : BUFFER_SIZE;
            const uint mxsz = absz < (1 << 26) ? absz * 16 : 1 << 30;
            hashSize = hashSize < mxsz ? hashSize : mxsz;
-           bsVersion = ctx->getInt("bsVersion", bsVersion);
        }
 
-       if (bsVersion > 6) {
+       if (_bsVersion > 6) {
           // The ring buffer and hash table use bit masks for indexing.
           // Normalize their sizes to powers of two before creating the masks.
           bufferSize = 1u << Global::_log2(bufferSize);
           hashSize = 1u << Global::_log2(hashSize);
        }
 
-       mixersSize <<= (2 * extraMem);
+       mixersSize <<= (((_bsVersion >= 8) ? 3 : 2) * extraMem);
        statesSize <<= (2 * extraMem);
        hashSize <<= (2 * extraMem);
 
        // Cap hash size for java compatibility
-       if ((bsVersion > 5) && (hashSize > 1024 * 1024 * 1024))
+       if ((_bsVersion > 5) && (hashSize > 1024 * 1024 * 1024))
            hashSize = 1024 * 1024 * 1024;
 
        _statesMask = statesSize - 1;
        _mixersMask = (mixersSize - 1) & ~1;
        _hashMask = hashSize - 1;
        _bufferMask = bufferSize - 1;
-       _mixers = new TPAQMixer[mixersSize];
-       _bigStatesMap = new uint8[statesSize];
-       _smallStatesMap0 = new uint8[1 << 16];
-       _smallStatesMap1 = new uint8[1 << 24];
-       _hashes = new int[hashSize];
-       _buffer = new byte[bufferSize];
+       // Pack a 6-bit _c4 verification tag in the top bits of _hashes[] when
+       // bsVersion >= 8 (findMatch requires len >= 4, i.e. exact _c4 match)
+       // and the block fits without wrapping over the initial zero padding.
+       _useHashTag = _useDeadband && (blockSizeForTag > 0) &&
+                     (bufferSize > 3) && (uint(blockSizeForTag) <= bufferSize - 3);
+       _mixers = nullptr;
+       _bigStatesMap = nullptr;
+       _smallStatesMap0 = nullptr;
+       _smallStatesMap1 = nullptr;
+       _hashes = nullptr;
+       _buffer = nullptr;
 
+       try {
+           _mixers = new TPAQMixer[mixersSize];
+           _bigStatesMap = new uint8[statesSize];
+           _smallStatesMap0 = new uint8[1 << 16];
+           _smallStatesMap1 = new uint8[1 << 24];
+           _hashes = new int[hashSize];
+           _buffer = new byte[bufferSize];
+           _byteStates = new uint8[65536];
+           _confidenceStates = new uint8[1 << 18];
+       }
+       catch (...) {
+           releaseBuffers();
+           throw;
+       }
+
+       memset(_byteStates, 0, 65536);
+       memset(_confidenceStates, 0, 1 << 18);
+
+       for (int i = 0; i < 256; i++) {
+           _byteProbs[i] = 1U << 29;
+           _confidenceProbs[i] = 1U << 29;
+       }
+
+       _pendingPrediction = _pendingCp6 = false;
+       _pendingCp6Bit = _contextMatchLen = _pendingSseBit = 0;
        reset();
    }
 
    template <bool T>
-   bool TPAQPredictor<T>::reset() {
+   bool TPAQModel<T>::reset() {
        _pr = 2048;
        _c0 = 1;
        _c4 = 0;
@@ -399,11 +494,19 @@ namespace kanzi
        _cp6 = &_bigStatesMap[0];
        _ctx0 = _ctx1 = _ctx2 = _ctx3 = 0;
        _ctx4 = _ctx5 = _ctx6 = 0;
+       _mp0 = _mp1 = _mp2 = _mp3 = _mp4 = _mp5 = _mp6 = _mp7 = _mlogit = 0;
+       _mpr = 2048;
        return true;
    }
 
    template <bool T>
-   TPAQPredictor<T>::~TPAQPredictor()
+   TPAQModel<T>::~TPAQModel()
+   {
+       releaseBuffers();
+   }
+
+   template <bool T>
+   void TPAQModel<T>::releaseBuffers()
    {
        delete[] _bigStatesMap;
        delete[] _smallStatesMap0;
@@ -411,65 +514,63 @@ namespace kanzi
        delete[] _hashes;
        delete[] _buffer;
        delete[] _mixers;
+       delete[] _byteStates;
+       delete[] _confidenceStates;
    }
 
    // Update the probability model
    template <bool T>
-   void TPAQPredictor<T>::update(int bit)
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::update(int bit)
    {
-       _mixer->update(bit);
        _c0 += (_c0 + bit);
        _bpos--;
+       computePrediction<true>(bit);
+   }
 
-       if (_bpos == 0) {
-           _buffer[_pos & _bufferMask] = byte(_c0);
-           _pos++;
-           _c8 = (_c8 << 8) | ((_c4 >> 24) & 0xFF);
-           _c4 = (_c4 << 8) | (_c0 & 0xFF);
-           _hash = (((_hash * HASH) << 4) + _c4) & _hashMask;
-           _c0 = 1;
-           _bpos = 8;
-           _binCount += ((_c4 >> 7) & 1);
+   template <bool T>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::updateLastBit(int bit)
+   {
+       const bool updateState = _mixer->update(bit, _useDeadband, _mpr, _mp0, _mp1, _mp2, _mp3, _mp4, _mp5, _mp6, _mp7);
+       _c0 += (_c0 + bit);
+       _bpos--;
+       advanceByte(int(_c0 & 255));
 
-           // Select Neural Net
-           _mixer = &_mixers[(_c4 & _mixersMask) + (_matchLen != 0 ? 1 : 0)];
-
-           // Add contexts to NN
-           _ctx0 = (_c4 & 0xFF) << 8;
-           _ctx1 = (_c4 & 0xFFFF) << 8;
-           _ctx2 = createContext(2, _c4 & 0x00FFFFFF);
-           _ctx3 = createContext(3, _c4);
-
-           if (_binCount < (_pos >> 2)) {
-               // Mostly text or mixed
-               _ctx4 = createContext(_ctx1, _c4 ^ (_c8 & 0xFFFF));
-               _ctx5 = (_c8 & MASK_F0F0F000) | ((_c4 & MASK_F0F0F000) >> 4);
-
-               if (T == true) {
-                  const uint h1 = ((_c4 & MASK_80808080) == 0) ?
-                      _c4 & MASK_4F4FFFFF : _c4 & MASK_80808080;
-                  const uint h2 = ((_c8 & MASK_80808080) == 0) ?
-                      _c8 & MASK_4F4FFFFF : _c8 & MASK_80808080;
-                  _ctx6 = hash(h1 << 2, h2 >> 2);
-               }
-           }
-           else {
-               // Mostly binary
-               _ctx4 = createContext(HASH + _matchLen, _c4 ^ (_c4 & 0x000FFFFF));
-               _ctx5 = _ctx0 | (_c8 << 16);
-
-               if (T == true) {
-                  _ctx6 = hash(_c4 & 0xFFFF0000, _c8 >> 16);
-               }
-           }
-
-           findMatch();
-           _matchVal = int(_buffer[_matchPos & _bufferMask]) | 0x100;
-
-           // Keep track current position
-           _hashes[_hash] = _pos;
+       if (updateState == true) {
+           const uint8* table = STATE_TRANSITIONS[bit];
+           *_cp0 = table[*_cp0];
+           *_cp1 = table[*_cp1];
+           *_cp2 = table[*_cp2];
+           *_cp3 = table[*_cp3];
+           *_cp4 = table[*_cp4];
+           *_cp5 = table[*_cp5];
        }
 
+       // Retain the legacy ordering if cp6 aliases a state read for the next byte.
+       _pendingCp6 = T && updateState;
+       _pendingCp6Bit = bit;
+       _pendingSseBit = bit;
+       _pendingPrediction = true;
+   }
+
+   template <bool T>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::preparePrediction()
+   {
+       // If the code reaches bit prediction after a bypass candidate, its match flag was
+       // rejected. Drop that match before predicting the byte's first bit.
+       if (_attempted) {
+           _attempted = false;
+           _matchLen = 0;
+           _contextMatchLen = 0;
+       }
+
+       if (_pendingPrediction)
+           prepareBytePrediction();
+   }
+
+   template <bool T>
+   template <bool UPDATE>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::computePrediction(int bit)
+   {
        // Get initial predictions
        // It has been observed that accessing memory via [ctx ^ c] is significantly faster
        // on SandyBridge/Windows and slower on SkyLake/Linux except when [ctx & 255 == 0]
@@ -483,14 +584,18 @@ namespace kanzi
        prefetchRead(&_bigStatesMap[idx3]);
        prefetchRead(&_bigStatesMap[idx4]);
        prefetchRead(&_bigStatesMap[idx5]);
-
        const uint8* table = STATE_TRANSITIONS[bit];
-       *_cp0 = table[*_cp0];
-       *_cp1 = table[*_cp1];
-       *_cp2 = table[*_cp2];
-       *_cp3 = table[*_cp3];
-       *_cp4 = table[*_cp4];
-       *_cp5 = table[*_cp5];
+       const bool updateState = UPDATE && _mixer->update(bit, _useDeadband, _mpr, _mp0, _mp1, _mp2, _mp3, _mp4, _mp5, _mp6, _mp7);
+
+       if (updateState == true) {
+           *_cp0 = table[*_cp0];
+           *_cp1 = table[*_cp1];
+           *_cp2 = table[*_cp2];
+           *_cp3 = table[*_cp3];
+           *_cp4 = table[*_cp4];
+           *_cp5 = table[*_cp5];
+       }
+
        _cp0 = &_smallStatesMap0[_ctx0 + _c0];
        const int p0 = STATE_MAP[*_cp0];
        _cp1 = &_smallStatesMap1[_ctx1 + _c0];
@@ -509,32 +614,59 @@ namespace kanzi
 
        if (T == false) {
           // Mix predictions using NN
-          p = _mixer->get(p0, p1, p2, p3, p4, p5, p7, p7);
+          _mp0 = p0; _mp1 = p1; _mp2 = p2; _mp3 = p3;
+          _mp4 = p4; _mp5 = p5; _mp6 = p7; _mp7 = p7;
+          p = _mixer->get(p0, p1, p2, p3, p4, p5, p7, p7, _mlogit);
+          _mpr = p;
 
-          // SSE (Secondary Symbol Estimation)
-          if (_binCount < (_pos >> 3)) {
-              p = (3 * _sse0.get(bit, p, _c0) + p) >> 2;
+          // SSE (Secondary Symbol Estimation): v8+ runs unconditionally for TPAQ,
+          // while v7 keeps the legacy _binCount < (_pos >> 3) gate.
+          if (_useDeadband || (_binCount < (_pos >> 3))) {
+              const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
+              const int pSse = _sse0.get(bit, pSseInput, _c0);
+              p = (3 * pSse + p) >> 2;
           }
        } else {
           // One more prediction
           const int idx6 = (uint(_ctx6) + _c0) & _statesMask;
           prefetchRead(&_bigStatesMap[idx6]);
-          *_cp6 = table[*_cp6];
+
+          if (UPDATE && updateState)
+              *_cp6 = table[*_cp6];
+          else if (!UPDATE && _pendingCp6) {
+              *_cp6 = STATE_TRANSITIONS[_pendingCp6Bit][*_cp6];
+              _pendingCp6 = false;
+          }
+
           _cp6 = &_bigStatesMap[idx6];
           const int p6 = STATE_MAP[*_cp6];
 
           // Mix predictions using NN
-          p = _mixer->get(p0, p1, p2, p3, p4, p5, p6, p7);
+          _mp0 = p0; _mp1 = p1; _mp2 = p2; _mp3 = p3;
+          _mp4 = p4; _mp5 = p5; _mp6 = p6; _mp7 = p7;
+          p = _mixer->get(p0, p1, p2, p3, p4, p5, p6, p7, _mlogit);
+          _mpr = p;
 
           // SSE (Secondary Symbol Estimation)
+          const int sse1Ctx = (_bsVersion >= 8)
+              ? (int(_ctx0 + _c0) + (((_c4 & 0xFFu) == ((_c4 >> 8) & 0xFFu)) ? 65536 : 0) + ((_matchLen > 0) ? 131072 : 0))
+              : int(_ctx0 + _c0);
+
           if (_binCount < (_pos >> 3)) {
-              p = _sse1.get(bit, p, _ctx0 + _c0);
+              const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
+              p = _sse1.get(bit, pSseInput, sse1Ctx);
           }
           else {
-              if (_binCount >= (_pos >> 2))
-                 p = (3 * _sse0.get(bit, p, _c0) + p) >> 2;
-
-              p = (3 * _sse1.get(bit, p, _ctx0 + _c0) + p) >> 2;
+              if (_binCount >= (_pos >> 2)) {
+                 const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
+                 const int pSse = _sse0.get(bit, pSseInput, _c0);
+                 p = (3 * pSse + p) >> 2;
+                 p = (3 * _sse1.get(bit, Global::stretch(p), sse1Ctx) + p) >> 2;
+              }
+              else {
+                 const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
+                 p = (3 * _sse1.get(bit, pSseInput, sse1Ctx) + p) >> 2;
+              }
           }
        }
 
@@ -542,7 +674,140 @@ namespace kanzi
    }
 
    template <bool T>
-   void TPAQPredictor<T>::findMatch()
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::advanceByte(int value)
+   {
+       _contextMatchLen = _matchLen;
+       _buffer[_pos & _bufferMask] = byte(value);
+       _pos++;
+       _c8 = (_c8 << 8) | ((_c4 >> 24) & 0xFF);
+       _c4 = (_c4 << 8) | uint(value);
+       _hash = (((_hash * HASH) << 4) + _c4) & _hashMask;
+       _c0 = 1;
+       _bpos = 8;
+       _binCount += ((_c4 >> 7) & 1);
+
+
+       findMatch();
+       // _matchVal is only consumed when _matchLen > 0; avoid reading _buffer on misses.
+       if (_matchLen > 0)
+           _matchVal = int(_buffer[_matchPos & _bufferMask]) | 0x100;
+
+       // Keep track of current position (with optional 6-bit _c4 tag in bits 31..26)
+       const uint tag = _useHashTag ? ((_c4 * HASH_TAG) & 0xFC000000u) : 0u;
+       _hashes[_hash] = int(tag | uint(_pos));
+   }
+
+   template <bool T>
+   void TPAQModel<T>::skipByte(int value)
+   {
+       // The byte flag is coded outside the bit predictor. Complete the one
+       // deferred state transition from the preceding byte, then advance the
+       // byte contexts without running eight bit-level updates.
+       if (_pendingCp6) {
+           *_cp6 = STATE_TRANSITIONS[_pendingCp6Bit][*_cp6];
+           _pendingCp6 = false;
+       }
+
+       advanceByte(value);
+       _pendingPrediction = true;
+   }
+
+   template <bool T>
+   int TPAQModel<T>::getByteBypassProbability(int& value)
+   {
+       _attempted = false;
+       _watchMatch = (_matchLen >= _minBypassLength) && (_matchLen > 0);
+
+       // A negative result makes the caller use the regular eight-bit path.
+       if (_watchMatch == false)
+           return -1;
+
+       _expectedByte = _matchVal & 255;
+       _pairIndex = ((_c4 & 255) << 8) | uint(_expectedByte);
+       _confidenceIndex = _hash & ((1 << 18) - 1);
+       const int p1 = int(_byteProbs[_byteStates[_pairIndex]] >> 18);
+       const int p2 = int(_confidenceProbs[_confidenceStates[_confidenceIndex]] >> 18);
+       const int p = (p1 + 7 * p2 + 4) >> 3;
+
+       if (p <= _minBypassProbability)
+           return -1;
+
+       _attempted = true;
+       value = _expectedByte;
+       return p < 4095 ? p : 4095;
+   }
+
+   template <bool T>
+   bool TPAQModel<T>::updateByteBypass(int value)
+   {
+       if (_watchMatch == false) {
+           _attempted = false;
+           return false;
+       }
+
+       const int matched = (value == _expectedByte);
+       uint8& s1 = _byteStates[_pairIndex];
+       uint8& s2 = _confidenceStates[_confidenceIndex];
+       const int y = matched ? 1 : 0;
+       _byteProbs[s1] += ((y << 30) - int(_byteProbs[s1])) >> 10;
+       _confidenceProbs[s2] += ((y << 30) - int(_confidenceProbs[s2])) >> 10;
+       s1 = STATE_TRANSITIONS[y][s1];
+       s2 = STATE_TRANSITIONS[y][s2];
+       const bool bypass = _attempted && matched;
+       _attempted = false;
+       return bypass;
+   }
+
+   template <bool T>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::prepareBytePrediction()
+   {
+       _pendingPrediction = false;
+       // Select Neural Net
+       _mixer = &_mixers[(_c4 & _mixersMask) + (_contextMatchLen != 0 ? 1 : 0)];
+
+       // Add contexts to NN
+       _ctx0 = (_c4 & 0xFF) << 8;
+       _ctx1 = (_c4 & 0xFFFF) << 8;
+       _ctx2 = createContext(2, _c4 & 0x00FFFFFF);
+       _ctx3 = createContext(3, _c4);
+
+       if (_binCount < (_pos >> 2)) {
+           // Mostly text or mixed
+           _ctx4 = (!T && _useDeadband && (_contextMatchLen == 0)) ?
+               createContext(4, _c4 & 0xF0F0F0FFu) :
+               createContext(_ctx1, _c4 ^ (_c8 & 0xFFFF));
+           _ctx5 = (_c8 & MASK_F0F0F000) | ((_c4 & MASK_F0F0F000) >> 4);
+
+           if (T == true) {
+              const uint h1 = ((_c4 & MASK_80808080) == 0) ?
+                  _c4 & MASK_4F4FFFFF : _c4 & MASK_80808080;
+              const uint h2 = ((_c8 & MASK_80808080) == 0) ?
+                  _c8 & MASK_4F4FFFFF : _c8 & MASK_80808080;
+              const uint x = h1 << 2;
+              const uint y = h2 >> 2;
+              const int h = x * HASH ^ y * HASH;
+              _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
+           }
+       }
+       else {
+           // Mostly binary
+           _ctx4 = createContext(HASH + _contextMatchLen, _c4 ^ (_c4 & 0x000FFFFF));
+           _ctx5 = _ctx0 | (_c8 << 16);
+
+           if (T == true) {
+              const uint x = _c4 & 0xFFFF0000;
+              const uint y = _c8 >> 16;
+              const int h = x * HASH ^ y * HASH;
+              _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
+           }
+       }
+
+       computePrediction<false>(_pendingSseBit);
+   }
+
+
+   template <bool T>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::findMatch()
    {
        // Update ongoing sequence match or detect match in the buffer (LZ like)
        if (_matchLen > 0) {
@@ -554,62 +819,64 @@ namespace kanzi
        }
 
        // Retrieve match position
-       _matchPos = _hashes[_hash];
+       const uint entry = uint(_hashes[_hash]);
+
+       if (entry == 0)
+           return;
+
+       if (_useHashTag) {
+           if (((entry ^ (_c4 * HASH_TAG)) & 0xFC000000u) != 0)
+               return;
+
+           _matchPos = int(entry & 0x03FFFFFFu);
+       }
+       else {
+           _matchPos = int(entry);
+       }
 
        // Detect match
        if ((_matchPos != 0) && (uint(_pos - _matchPos) <= _bufferMask)) {
-           int r = _matchLen + 2;
+           const int start = _useDeadband ? 1 : 2;
+           const int maxR = MAX_LENGTH + start - 1;
+           int r = start;
 
-           // Compare four pairs at once when both logical ranges are physically
+           // Compare 8 bytes at once when both logical ranges are physically
            // contiguous. Wrapping ranges use the scalar path below.
-           while (r + 6 <= MAX_LENGTH) {
+           while (r + 7 <= maxR) {
                const uint p0 = uint(_pos - r - 7) & _bufferMask;
                const uint p1 = uint(_matchPos - r - 7) & _bufferMask;
 
                if ((p0 > _bufferMask - 7) || (p1 > _bufferMask - 7))
                    break;
 
-               // Read as big endian so the newest byte is in the low bits.
-               // This makes trailingZeros() identify the first mismatch in
-               // the same direction as the original pair-by-pair scan.
+               // Read as big endian so the newest byte (_pos - r) is in the low bits,
+               // allowing trailingZeros() to count backward matching bytes directly.
                const uint64 diff = uint64(BigEndian::readLong64(&_buffer[p0])) ^
                                    uint64(BigEndian::readLong64(&_buffer[p1]));
 
                if (diff != 0) {
-                   // Round down to a complete pair. The scalar loop below
-                   // locates the exact mismatching pair.
-                   r += (Global::trailingZeros(diff) >> 4) << 1;
-                   break;
+                   const int len = (r - start) + (Global::trailingZeros(diff) >> 3);
+                   _matchLen = _useDeadband ? ((len >= 4) ? len - 1 : 0) : (len & ~1);
+                   return;
                }
 
                r += 8;
            }
 
-           // Locate the first mismatching pair and preserve the original
-           // even-length match semantics.
-           while (r <= MAX_LENGTH) {
-               if ((_buffer[(_pos - r - 1) & _bufferMask]) != (_buffer[(_matchPos - r - 1) & _bufferMask]))
-                   break;
-
+           while (r <= maxR) {
                if ((_buffer[(_pos - r) & _bufferMask]) != (_buffer[(_matchPos - r) & _bufferMask]))
                    break;
 
-               r += 2;
+               r++;
            }
 
-           _matchLen = r - 2;
+           const int len = r - start;
+           _matchLen = _useDeadband ? ((len >= 4) ? len - 1 : 0) : (len & ~1);
        }
    }
 
    template <bool T>
-   inline int TPAQPredictor<T>::hash(uint x, uint y) const
-   {
-       const int h = x * HASH ^ y * HASH;
-       return (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
-   }
-
-   template <bool T>
-   inline int TPAQPredictor<T>::createContext(uint ctxId, uint cx) const
+   KANZI_ALWAYS_INLINE int TPAQModel<T>::createContext(uint ctxId, uint cx) const
    {
        cx = cx * 987654323 + ctxId;
        cx = (cx << 16) | (cx >> 16);
@@ -618,7 +885,7 @@ namespace kanzi
 
    // Get a prediction from the match model in [-2047..2048]
    template <bool T>
-   inline int TPAQPredictor<T>::getMatchContextPred()
+   KANZI_ALWAYS_INLINE int TPAQModel<T>::getMatchContextPred()
    {
        const uint matchPrefix = uint(_matchVal) >> _bpos;
 

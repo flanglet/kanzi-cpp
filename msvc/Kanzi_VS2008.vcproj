@@ -272,19 +272,19 @@
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\BinaryEntropyDecoder.cpp"
+				RelativePath="..\src\entropy\TPAQDecoder.cpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\BinaryEntropyDecoder.hpp"
+				RelativePath="..\src\entropy\TPAQDecoder.hpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\BinaryEntropyEncoder.cpp"
+				RelativePath="..\src\entropy\TPAQEncoder.cpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\BinaryEntropyEncoder.hpp"
+				RelativePath="..\src\entropy\TPAQEncoder.hpp"
 				>
 			</File>
 			<File
@@ -392,11 +392,11 @@
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\TPAQPredictor.cpp"
+				RelativePath="..\src\entropy\TPAQModel.cpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\TPAQPredictor.hpp"
+				RelativePath="..\src\entropy\TPAQModel.hpp"
 				>
 			</File>
 		</Filter>
@@ -714,10 +714,6 @@
 		</File>
 		<File
 			RelativePath="..\src\OutputStream.hpp"
-			>
-		</File>
-		<File
-			RelativePath="..\src\Predictor.hpp"
 			>
 		</File>
 		<File

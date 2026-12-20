@@ -75,7 +75,7 @@ LIB_COMMON_SOURCES=Global.cpp \
 	util/WallTimer.cpp \
 	entropy/EntropyUtils.cpp \
 	entropy/HuffmanCommon.cpp \
-	entropy/TPAQPredictor.cpp \
+	entropy/TPAQModel.cpp \
 	transform/AliasCodec.cpp \
 	transform/BWT.cpp \
 	transform/BWTS.cpp \
@@ -98,8 +98,8 @@ LIB_COMP_SOURCES=api/Compressor.cpp \
 	bitstream/DefaultOutputBitStream.cpp \
 	io/CompressedOutputStream.cpp \
 	entropy/ANSRangeEncoder.cpp \
-	entropy/BinaryEntropyEncoder.cpp \
 	entropy/CMEntropyEncoder.cpp \
+	entropy/TPAQEncoder.cpp \
 	entropy/ExpGolombEncoder.cpp \
 	entropy/FPAQEncoder.cpp \
 	entropy/HuffmanEncoder.cpp \
@@ -110,8 +110,8 @@ LIB_DECOMP_SOURCES=api/Decompressor.cpp \
 	bitstream/DefaultInputBitStream.cpp \
 	io/CompressedInputStream.cpp \
 	entropy/ANSRangeDecoder.cpp \
-	entropy/BinaryEntropyDecoder.cpp \
 	entropy/CMEntropyDecoder.cpp \
+	entropy/TPAQDecoder.cpp \
 	entropy/ExpGolombDecoder.cpp \
 	entropy/FPAQDecoder.cpp \
 	entropy/HuffmanDecoder.cpp \
