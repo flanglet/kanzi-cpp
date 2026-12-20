@@ -215,7 +215,8 @@ bool AliasCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw invalid_argument("Alias codec: Invalid output block");
 
-    if (output._length - output._index < getMaxEncodedLength(count))
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
         return false;
 
     Global::DataType dt = Global::UNDEFINED;
