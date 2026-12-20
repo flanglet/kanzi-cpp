@@ -50,7 +50,8 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw invalid_argument("RLT: Invalid output block");
 
-    if (output._length - output._index < getMaxEncodedLength(count))
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
         return false;
 
     const kanzi::byte* src = &input._array[input._index];

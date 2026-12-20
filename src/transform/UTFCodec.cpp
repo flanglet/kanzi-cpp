@@ -391,7 +391,7 @@ bool UTFCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw invalid_argument("UTFCodec: Invalid output block");
 
-    if (input._index + count > input._length)
+    if (count > input._length - input._index)
         return false;
 
     const kanzi::byte* src = &input._array[input._index];

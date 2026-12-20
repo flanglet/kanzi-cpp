@@ -32,7 +32,8 @@ bool SRT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw std::invalid_argument("SRT: Invalid output block");
 
-    if ((length < 0) || (output._length - output._index - MAX_HEADER_SIZE < length))
+    if ((length < 0) || (length > input._length - input._index) ||
+        (output._length - output._index - MAX_HEADER_SIZE < length))
         return false;
 
     uint freqs[256] = { 0 };
@@ -205,7 +206,7 @@ bool SRT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw std::invalid_argument("SRT: Invalid output block");
 
-    if ((length < 256) || (input._index + length > input._length))
+    if ((length < 256) || (length > input._length - input._index))
         return false;
 
     uint freqs[256] = { 0 };

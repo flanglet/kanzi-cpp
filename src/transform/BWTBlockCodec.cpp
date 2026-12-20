@@ -157,7 +157,7 @@ bool BWTBlockCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::by
            const int blockMode = int(input._array[input._index++]);
            const int pIndexSizeBytes = 1 + ((blockMode >> 6) & 0x03);
 
-           if ((blockSize < pIndexSizeBytes) || (input._index + (pIndexSizeBytes - 1) > input._length))
+           if ((blockSize < pIndexSizeBytes) || (pIndexSizeBytes - 1 > input._length - input._index))
                return false;
 
            blockSize -= pIndexSizeBytes;

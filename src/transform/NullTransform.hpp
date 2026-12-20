@@ -54,10 +54,10 @@ namespace kanzi
        if (!SliceArray<byte>::isValid(output))
            throw std::invalid_argument("Invalid output block");
 
-       if (input._index + length > input._length)
+       if ((length < 0) || (length > input._length - input._index))
            return false;
 
-       if (output._index + length > output._length)
+       if (length > output._length - output._index)
            return false;
 
        std::memmove(&output._array[output._index], &input._array[input._index], size_t(length));

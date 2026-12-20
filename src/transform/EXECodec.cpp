@@ -101,7 +101,8 @@ bool EXECodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     if (!SliceArray<kanzi::byte>::isValid(output))
         throw std::invalid_argument("EXECodec: Invalid output block");
 
-    if (output._length - output._index < getMaxEncodedLength(count))
+    if ((count > input._length - input._index) ||
+        (output._length - output._index < getMaxEncodedLength(count)))
         return false;
 
     if (_pCtx != nullptr) {
