@@ -234,19 +234,25 @@ namespace kanzi {
         }
 
     private:
-        static const uint HASH_LOG;
+        static const uint HASH_LOG = 18;
         static const int MIN_MATCH;
         static const int MIN_DISTANCE;
         static const int MAX_DISTANCE;
         static const int MAX_MATCH;
         static const int TAIL;
         static const int MIN_BLOCK_LENGTH;
+        static const int MAX_TAGGED_BLOCK;
+        static const uint32 POS_MASK;
+        static const uint32 TAG_MASK;
 
         int32* _hashes;
         int _hashSize;
 
-        static int hash(const byte* p, uint shift);
-        static int hash(uint64 value, uint shift);
+        template <bool USE_TAG, uint FIXED_LOG>
+        static int forwardLoop(int32* hashes, const byte* src, byte* dst, int count, uint hashLog);
+        template <bool USE_TAG>
+        static void storeHash(int32* hashes, uint64 value, uint hashShift, uint tagShift, int pos);
+        static uint64 hashProduct(uint64 value);
         static bool equals6(uint64 value, const byte* p);
         static int findMatch(const byte src[], int pos, int ref, int limit);
         static int writeLength(byte dst[], int length);
@@ -254,19 +260,14 @@ namespace kanzi {
     };
 
 
-    inline int LZFCodec::hash(uint64 value, uint shift)
+    inline uint64 LZFCodec::hashProduct(uint64 value)
     {
 #if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-        return int(((value << 16) * uint64(0xCF1BBCDCB7A56463ULL)) >> shift);
+        return (value << 16) * uint64(0xCF1BBCDCB7A56463ULL);
 #else
         const uint64 mult = (uint64(0xCF1BBCDCU) << 32) | uint64(0xB7A56463U);
-        return int(((value << 16) * mult) >> shift);
+        return (value << 16) * mult;
 #endif
-    }
-
-    inline int LZFCodec::hash(const byte* p, uint shift)
-    {
-        return hash(uint64(LittleEndian::readLong64(p)), shift);
     }
 
     inline bool LZFCodec::equals6(uint64 value, const byte* p)
