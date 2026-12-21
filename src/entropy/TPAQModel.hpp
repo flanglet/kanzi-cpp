@@ -32,7 +32,7 @@ namespace kanzi
    inline uint tpaqChunkLength(uint count)
    {
        const uint maxChunkSize = 1u << 26;
-       const uint length = std::max(count, 64u);
+       const uint length = (std::max)(count, 64u);
 
        if (length >= maxChunkSize)
            return (length / 8 < maxChunkSize) ? (count >> 3) : (count >> 4);
