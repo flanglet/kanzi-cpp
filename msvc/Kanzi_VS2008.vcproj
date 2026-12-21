@@ -272,11 +272,15 @@
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\TPAQDecoder.cpp"
+				RelativePath="..\src\entropy\CMEntropyDecoder.cpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\TPAQDecoder.hpp"
+				RelativePath="..\src\entropy\CMEntropyEncoder.cpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\entropy\TPAQDecoder.cpp"
 				>
 			</File>
 			<File
@@ -284,15 +288,31 @@
 				>
 			</File>
 			<File
+				RelativePath="..\src\entropy\TPAQModel.cpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\entropy\CMEntropyDecoder.hpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\entropy\CMEntropyEncoder.hpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\entropy\CMEntropyModel.hpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\entropy\TPAQDecoder.hpp"
+				>
+			</File>
+			<File
 				RelativePath="..\src\entropy\TPAQEncoder.hpp"
 				>
 			</File>
 			<File
-				RelativePath="..\src\entropy\CMPredictor.cpp"
-				>
-			</File>
-			<File
-				RelativePath="..\src\entropy\CMPredictor.hpp"
+				RelativePath="..\src\entropy\TPAQModel.hpp"
 				>
 			</File>
 			<File
@@ -389,14 +409,6 @@
 			</File>
 			<File
 				RelativePath="..\src\entropy\RangeEncoder.hpp"
-				>
-			</File>
-			<File
-				RelativePath="..\src\entropy\TPAQModel.cpp"
-				>
-			</File>
-			<File
-				RelativePath="..\src\entropy\TPAQModel.hpp"
 				>
 			</File>
 		</Filter>
@@ -581,6 +593,14 @@
 			</File>
 			<File
 				RelativePath="..\src\transform\UTFCodec.hpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\transform\FRZRLT.cpp"
+				>
+			</File>
+			<File
+				RelativePath="..\src\transform\FRZRLT.hpp"
 				>
 			</File>
 			<File

@@ -151,9 +151,12 @@
     <ClInclude Include="..\src\entropy\AdaptiveProbMap.hpp" />
     <ClInclude Include="..\src\entropy\ANSRangeDecoder.hpp" />
     <ClInclude Include="..\src\entropy\ANSRangeEncoder.hpp" />
+    <ClInclude Include="..\src\entropy\CMEntropyDecoder.hpp" />
+    <ClInclude Include="..\src\entropy\CMEntropyEncoder.hpp" />
+    <ClInclude Include="..\src\entropy\CMEntropyModel.hpp" />
     <ClInclude Include="..\src\entropy\TPAQDecoder.hpp" />
     <ClInclude Include="..\src\entropy\TPAQEncoder.hpp" />
-    <ClInclude Include="..\src\entropy\CMPredictor.hpp" />
+    <ClInclude Include="..\src\entropy\TPAQModel.hpp" />
     <ClInclude Include="..\src\entropy\EntropyCodecFactory.hpp" />
     <ClInclude Include="..\src\entropy\EntropyUtils.hpp" />
     <ClInclude Include="..\src\entropy\ExpGolombDecoder.hpp" />
@@ -167,7 +170,6 @@
     <ClInclude Include="..\src\entropy\NullEntropyEncoder.hpp" />
     <ClInclude Include="..\src\entropy\RangeDecoder.hpp" />
     <ClInclude Include="..\src\entropy\RangeEncoder.hpp" />
-    <ClInclude Include="..\src\entropy\TPAQModel.hpp" />
     <ClInclude Include="..\src\Error.hpp" />
     <ClInclude Include="..\src\Event.hpp" />
     <ClInclude Include="..\src\Global.hpp" />
@@ -203,6 +205,7 @@
     <ClInclude Include="..\src\transform\TransformFactory.hpp" />
     <ClInclude Include="..\src\transform\TransformSequence.hpp" />
     <ClInclude Include="..\src\transform\UTFCodec.hpp" />
+    <ClInclude Include="..\src\transform\FRZRLT.hpp" />
     <ClInclude Include="..\src\transform\ZRLT.hpp" />
     <ClInclude Include="..\src\types.hpp" />
     <ClInclude Include="..\src\api\Compressor.hpp" />
@@ -221,9 +224,11 @@
     <ClCompile Include="..\src\bitstream\DefaultOutputBitStream.cpp" />
     <ClCompile Include="..\src\entropy\ANSRangeDecoder.cpp" />
     <ClCompile Include="..\src\entropy\ANSRangeEncoder.cpp" />
+    <ClCompile Include="..\src\entropy\CMEntropyDecoder.cpp" />
+    <ClCompile Include="..\src\entropy\CMEntropyEncoder.cpp" />
     <ClCompile Include="..\src\entropy\TPAQDecoder.cpp" />
     <ClCompile Include="..\src\entropy\TPAQEncoder.cpp" />
-    <ClCompile Include="..\src\entropy\CMPredictor.cpp" />
+    <ClCompile Include="..\src\entropy\TPAQModel.cpp" />
     <ClCompile Include="..\src\entropy\EntropyUtils.cpp" />
     <ClCompile Include="..\src\entropy\ExpGolombDecoder.cpp" />
     <ClCompile Include="..\src\entropy\ExpGolombEncoder.cpp" />
@@ -234,7 +239,6 @@
     <ClCompile Include="..\src\entropy\HuffmanEncoder.cpp" />
     <ClCompile Include="..\src\entropy\RangeDecoder.cpp" />
     <ClCompile Include="..\src\entropy\RangeEncoder.cpp" />
-    <ClCompile Include="..\src\entropy\TPAQModel.cpp" />
     <ClCompile Include="..\src\Event.cpp" />
     <ClCompile Include="..\src\Global.cpp" />
     <ClCompile Include="..\src\io\CompressedInputStream.cpp" />
@@ -253,6 +257,7 @@
     <ClCompile Include="..\src\transform\SRT.cpp" />
     <ClCompile Include="..\src\transform\TextCodec.cpp" />
     <ClCompile Include="..\src\transform\UTFCodec.cpp" />
+    <ClCompile Include="..\src\transform\FRZRLT.cpp" />
     <ClCompile Include="..\src\transform\ZRLT.cpp" />
     <ClCompile Include="..\src\util\WallTimer.cpp" />
     <ClCompile Include="..\src\api\Compressor.cpp" />

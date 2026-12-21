@@ -158,9 +158,12 @@
     <ClInclude Include="$(KanziSourceRoot)\entropy\AdaptiveProbMap.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\ANSRangeDecoder.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\ANSRangeEncoder.hpp" />
+    <ClInclude Include="$(KanziSourceRoot)\entropy\CMEntropyDecoder.hpp" />
+    <ClInclude Include="$(KanziSourceRoot)\entropy\CMEntropyEncoder.hpp" />
+    <ClInclude Include="$(KanziSourceRoot)\entropy\CMEntropyModel.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\TPAQDecoder.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\TPAQEncoder.hpp" />
-    <ClInclude Include="$(KanziSourceRoot)\entropy\CMPredictor.hpp" />
+    <ClInclude Include="$(KanziSourceRoot)\entropy\TPAQModel.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\EntropyUtils.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\ExpGolombDecoder.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\ExpGolombEncoder.hpp" />
@@ -173,7 +176,6 @@
     <ClInclude Include="$(KanziSourceRoot)\entropy\NullEntropyEncoder.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\RangeDecoder.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\entropy\RangeEncoder.hpp" />
-    <ClInclude Include="$(KanziSourceRoot)\entropy\TPAQModel.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\Error.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\Event.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\Global.hpp" />
@@ -208,6 +210,7 @@
     <ClInclude Include="$(KanziSourceRoot)\transform\TransformFactory.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\transform\TransformSequence.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\transform\UTFCodec.hpp" />
+    <ClInclude Include="$(KanziSourceRoot)\transform\FRZRLT.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\transform\ZRLT.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\types.hpp" />
     <ClInclude Include="$(KanziSourceRoot)\api\Compressor.hpp" />
@@ -226,9 +229,11 @@
     <ClCompile Include="$(KanziSourceRoot)\bitstream\DefaultOutputBitStream.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\ANSRangeDecoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\ANSRangeEncoder.cpp" />
+    <ClCompile Include="$(KanziSourceRoot)\entropy\CMEntropyDecoder.cpp" />
+    <ClCompile Include="$(KanziSourceRoot)\entropy\CMEntropyEncoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\TPAQDecoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\TPAQEncoder.cpp" />
-    <ClCompile Include="$(KanziSourceRoot)\entropy\CMPredictor.cpp" />
+    <ClCompile Include="$(KanziSourceRoot)\entropy\TPAQModel.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\EntropyUtils.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\ExpGolombDecoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\ExpGolombEncoder.cpp" />
@@ -239,7 +244,6 @@
     <ClCompile Include="$(KanziSourceRoot)\entropy\HuffmanEncoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\RangeDecoder.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\entropy\RangeEncoder.cpp" />
-    <ClCompile Include="$(KanziSourceRoot)\entropy\TPAQModel.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\Event.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\Global.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\io\CompressedInputStream.cpp" />
@@ -258,6 +262,7 @@
     <ClCompile Include="$(KanziSourceRoot)\transform\SRT.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\transform\TextCodec.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\transform\UTFCodec.cpp" />
+    <ClCompile Include="$(KanziSourceRoot)\transform\FRZRLT.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\transform\ZRLT.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\util\WallTimer.cpp" />
     <ClCompile Include="$(KanziSourceRoot)\api\Compressor.cpp" />
