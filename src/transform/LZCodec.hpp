@@ -260,6 +260,30 @@ namespace kanzi {
     };
 
 
+    template <bool CHECK_TAIL>
+    inline int findMatchForward(const byte src[], int pos, int ref, int maxMatch)
+    {
+        int n = 0;
+
+        while (n + 8 <= maxMatch) {
+            const uint64 diff = uint64(LittleEndian::readLong64(&src[pos + n])) ^
+                                uint64(LittleEndian::readLong64(&src[ref + n]));
+
+            if (diff != 0)
+                return n + (Global::trailingZeros(diff) >> 3);
+
+            n += 8;
+        }
+
+        if (CHECK_TAIL) {
+            while ((n < maxMatch) && (src[pos + n] == src[ref + n]))
+                n++;
+        }
+
+        return n;
+    }
+
+
     inline uint64 LZFCodec::hashProduct(uint64 value)
     {
 #if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
@@ -283,22 +307,7 @@ namespace kanzi {
 
     inline int LZFCodec::findMatch(const byte src[], int pos, int ref, int limit)
     {
-        int length = MIN_MATCH;
-
-        while (length + 8 <= limit) {
-            const uint64 diff = uint64(LittleEndian::readLong64(&src[pos + length])) ^
-                                uint64(LittleEndian::readLong64(&src[ref + length]));
-
-            if (diff != 0)
-                return length + (Global::trailingZeros(diff) >> 3);
-
-            length += 8;
-        }
-
-        while ((length < limit) && (src[pos + length] == src[ref + length]))
-            length++;
-
-        return length;
+        return MIN_MATCH + findMatchForward<true>(src, pos + MIN_MATCH, ref + MIN_MATCH, limit - MIN_MATCH);
     }
 
     inline int LZFCodec::writeLength(byte dst[], int length)
@@ -398,20 +407,7 @@ namespace kanzi {
     template <bool T>
     inline int LZXCodec<T>::findMatch(const byte src[], const int srcIdx, const int ref, const int maxMatch)
     {
-        int n = 0;
-
-        while (n + 8 <= maxMatch) {
-            const int64 diff = LittleEndian::readLong64(&src[srcIdx + n]) ^ LittleEndian::readLong64(&src[ref + n]);
-
-            if (diff != 0) {
-                n += (Global::trailingZeros(uint64(diff)) >> 3);
-                break;
-            }
-
-            n += 8;
-        }
-
-        return n;
+        return findMatchForward<false>(src, srcIdx, ref, maxMatch);
     }
 
     inline uint32 LZPCodec::hash(uint32 ctx)
@@ -421,20 +417,7 @@ namespace kanzi {
 
     inline int LZPCodec::findMatch(const byte src[], const int srcIdx, const int ref, const int maxMatch)
     {
-        int n = 0;
-
-        while (n + 8 <= maxMatch) {
-            const int64 diff = LittleEndian::readLong64(&src[srcIdx + n]) ^ LittleEndian::readLong64(&src[ref + n]);
-
-            if (diff != 0) {
-                n += (Global::trailingZeros(uint64(diff)) >> 3);
-                break;
-            }
-
-            n += 8;
-        }
-
-        return n;
+        return findMatchForward<false>(src, srcIdx, ref, maxMatch);
     }
 
     inline uint32 LZPXCodec::hash(uint32 ctx, uint shift)
@@ -444,30 +427,7 @@ namespace kanzi {
 
     inline int LZPXCodec::findMatch(const byte src[], const int srcIdx, const int ref, const int maxMatch)
     {
-        int n = 0;
-
-        while (n + 8 <= maxMatch) {
-            const int64 diff = LittleEndian::readLong64(&src[srcIdx + n]) ^ LittleEndian::readLong64(&src[ref + n]);
-
-            if (diff != 0)
-                return n + (Global::trailingZeros(uint64(diff)) >> 3);
-
-            n += 8;
-        }
-
-        if (n + 4 <= maxMatch) {
-            const int32 diff = LittleEndian::readInt32(&src[srcIdx + n]) ^ LittleEndian::readInt32(&src[ref + n]);
-
-            if (diff != 0)
-                return n + (Global::trailingZeros(uint32(diff)) >> 3);
-
-            n += 4;
-        }
-
-        while ((n < maxMatch) && (src[srcIdx + n] == src[ref + n]))
-            n++;
-
-        return n;
+        return findMatchForward<true>(src, srcIdx, ref, maxMatch);
     }
 }
 #endif
