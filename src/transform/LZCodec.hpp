@@ -234,7 +234,7 @@ namespace kanzi {
         }
 
     private:
-        static const uint HASH_LOG = 18;
+        static const uint HASH_LOG;
         static const int MIN_MATCH;
         static const int MIN_DISTANCE;
         static const int MAX_DISTANCE;

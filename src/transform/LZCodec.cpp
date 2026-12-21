@@ -1460,7 +1460,7 @@ bool LZPCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
 }
 
 
-const uint LZFCodec::HASH_LOG;
+const uint LZFCodec::HASH_LOG = 18;
 const int LZFCodec::MIN_MATCH = 6;
 const int LZFCodec::MIN_DISTANCE = 8;
 const int LZFCodec::MAX_DISTANCE = (1 << 26) - 2;
