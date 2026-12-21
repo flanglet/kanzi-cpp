@@ -157,7 +157,8 @@ STATIC_LIB_SUFFIX := .a
 SHARED_LIB_SUFFIX := .so
 PROG_SUFFIX       :=
 # Default to -shared (Linux/GNU)
-SHARED_OPTION     := -shared
+SHARED_OPTION       := -shared
+SHARED_INSTALL_NAME =
 
 # Detect Windows or macOS
 ifeq ($(DETECTED_OS),Windows)
@@ -169,6 +170,7 @@ else ifeq ($(DETECTED_OS),Darwin)
     # macOS Specifics
     SHARED_LIB_SUFFIX := .dylib
     SHARED_OPTION     := -dynamiclib
+    SHARED_INSTALL_NAME = -Wl,-install_name,@rpath/$@
 endif
 
 STATIC_LIB := lib$(APP)$(STATIC_LIB_SUFFIX)
@@ -198,13 +200,13 @@ $(STATIC_DECOMP_LIB):$(LIB_DECOMP_OBJECTS)
 
 # Create shared libraries
 $(SHARED_LIB):$(LIB_OBJECTS)
-	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $+
+	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $(SHARED_INSTALL_NAME) $+
 
 $(SHARED_COMP_LIB):$(LIB_COMP_OBJECTS)
-	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $+
+	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $(SHARED_INSTALL_NAME) $+
 
 $(SHARED_DECOMP_LIB):$(LIB_DECOMP_OBJECTS)
-	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $+
+	$(CXX) -o ../lib/$@ $(LDFLAGS) $(SHARED_OPTION) $(SHARED_INSTALL_NAME) $+
 
 
 # Targets for test executables

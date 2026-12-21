@@ -170,6 +170,11 @@ set_target_properties(libkanzi_shared PROPERTIES
     VERSION "${KANZI_ABI_VERSION}"
     SOVERSION "${KANZI_SOVERSION}"
 )
+if(APPLE)
+    set_target_properties(libkanzi_shared PROPERTIES
+        INSTALL_NAME_DIR "@rpath"
+    )
+endif()
 
 #add_library(libkanzi_comp STATIC ${LIB_COMP_SOURCES})
 #add_library(libkanzi_decomp STATIC ${LIB_DECOMP_SOURCES})
@@ -220,6 +225,10 @@ if(UNIX AND NOT APPLE AND KANZI_INSTALL_RELATIVE_RPATH)
     set_target_properties(kanzi PROPERTIES
         BUILD_WITH_INSTALL_RPATH TRUE
         INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}"
+    )
+elseif(APPLE AND KANZI_INSTALL_RELATIVE_RPATH)
+    set_target_properties(kanzi PROPERTIES
+        INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}"
     )
 endif()
 
