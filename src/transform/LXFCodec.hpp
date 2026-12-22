@@ -43,15 +43,15 @@ namespace kanzi {
     //   Default params: M=192, H=18, chunkLog=22.
     class LXFCodec FINAL : public Transform<byte> {
     public:
-        LXFCodec(Context& ctx);
+        explicit LXFCodec(const Context& ctx);
 
-        ~LXFCodec();
+        ~LXFCodec() override;
 
-        bool forward(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
-        bool inverse(SliceArray<byte>& src, SliceArray<byte>& dst, int length);
+        bool forward(SliceArray<byte>& src, SliceArray<byte>& dst, int length) override;
+        bool inverse(SliceArray<byte>& src, SliceArray<byte>& dst, int length) override;
 
         // Required encoding output buffer size
-        int getMaxEncodedLength(int srcLen) const;
+        int getMaxEncodedLength(int srcLen) const override;
 
     private:
         static const int HASH_MULT;      // M: hash multiplier (192 = best avg rank with TPAQ)

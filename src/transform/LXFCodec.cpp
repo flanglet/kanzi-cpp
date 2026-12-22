@@ -32,7 +32,7 @@ const int LXFCodec::MIN_BLOCK_LENGTH = 64;
 const int LXFCodec::HEADER_SIZE = 3;
 
 
-LXFCodec::LXFCodec(Context& ctx)
+LXFCodec::LXFCodec(const Context& ctx)
 {
     _hashMult = ctx.getInt("lxfHashMult", HASH_MULT);
     const int hashLog = ctx.getInt("lxfHashLog", int(HASH_LOG));
