@@ -114,8 +114,8 @@ void TPAQEncoder<T>::flush()
 
     BigEndian::writeInt32(&_sba._array[_sba._index], int32(_high >> 24));
     _sba._index += 4;
-    _low <<= 32;
-    _high = (_high << 32) | MASK_0_32;
+    _low = (_low << 32) & TOP;
+    _high = ((_high << 32) | MASK_0_32) & TOP;
 }
 
 template <bool T>
