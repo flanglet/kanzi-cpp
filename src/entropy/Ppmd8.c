@@ -934,7 +934,10 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
 
 
 
-  do
+  /* kanzi-local fix: changed do-while to while to prevent OOB access
+   * ps[--numPs] when numPs==0 on entry (skip==true && c->Suffix==0).
+   * SonarCloud c:S3519 BLOCKER. Deviation from upstream 7-Zip Ppmd8.c. */
+  while (numPs != 0)
   {
     PPMD8_CTX_PTR c1;
     /* = AllocContext(p); */
@@ -957,7 +960,6 @@ static PPMD8_CTX_PTR Ppmd8_CreateSuccessors(CPpmd8 *p, BoolInt skip, CPpmd_State
     Ppmd8State_SetSuccessor(ps[--numPs], REF(c1));
     c = c1;
   }
-  while (numPs != 0);
   
   return c;
 }
