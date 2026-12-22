@@ -100,8 +100,8 @@ namespace kanzi
            return 0;
  
        if (count < _availBits) {
+           _current |= ((value << (64 - count)) >> (64 - _availBits));
            _availBits -= count;
-           _current |= (value << _availBits);
        }
        else {
            // Not enough spots available in 'current'
