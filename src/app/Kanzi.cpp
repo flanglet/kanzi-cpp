@@ -147,7 +147,7 @@ void printHelp(Printer& log, const string& mode, bool showHeader)
        log.println("        meaning higher compression levels could occasionally yield lower compression ratios.\n", true);
 
        log.println("   -e, --entropy=<codec>", true);
-       log.println("        Entropy codec [None|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true);
+       log.println("        Entropy codec [None|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM|PPMD]\n", true);
        log.println("   -t, --transform=<codec>", true);
        log.println("        Transform [None|BWT|BWTS|LZ|LZX|LZF|LZP|LZPX|LXF|ROLZ|ROLZX|RLT|ZRLT]", true);
        log.println("                  [FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK|DNA]", true);

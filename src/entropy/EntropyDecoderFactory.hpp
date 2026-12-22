@@ -26,6 +26,7 @@ limitations under the License.
 #include "NullEntropyDecoder.hpp"
 #include "RangeDecoder.hpp"
 #include "FPAQDecoder.hpp"
+#include "PPMdDecoder.hpp"
 #include "TPAQDecoder.hpp"
 
 
@@ -44,7 +45,7 @@ namespace kanzi {
        static const short ANS1_TYPE = 8; // Asymmetric Numerical System order 1
        static const short TPAQX_TYPE = 9; // Tangelo PAQ Extra
        static const short HUFFMAN1_TYPE = 10; // Huffman order 1
-       static const short RESERVED2 = 11; //Reserved
+       static const short PPMD_TYPE = 11; // PPMd (Prediction by Partial Matching)
        static const short RESERVED3 = 12; //Reserved
        static const short RESERVED4 = 13; //Reserved
        static const short RESERVED5 = 14; //Reserved
@@ -90,6 +91,9 @@ namespace kanzi {
        case TPAQX_TYPE:
            return new TPAQDecoder<true>(ibs, &ctx);
 
+       case PPMD_TYPE:
+           return new PPMdDecoder(ibs, &ctx);
+
        case NONE_TYPE:
            return new NullEntropyDecoder(ibs);
 
@@ -131,6 +135,9 @@ namespace kanzi {
 
        case TPAQX_TYPE:
            return "TPAQX";
+
+       case PPMD_TYPE:
+           return "PPMD";
 
        case NONE_TYPE:
            return "NONE";
@@ -175,6 +182,9 @@ namespace kanzi {
 
        if (name == "TPAQX")
            return TPAQX_TYPE;
+
+       if ((name == "PPMD") || (name == "PPMD8"))
+           return PPMD_TYPE;
 
        if (name == "NONE")
            return NONE_TYPE;
