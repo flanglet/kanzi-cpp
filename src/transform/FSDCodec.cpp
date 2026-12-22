@@ -16,6 +16,9 @@ limitations under the License.
 #include <stdexcept>
 
 #include "FSDCodec.hpp"
+#if defined(USE_INTRINSICS) && defined(__SSE2__)
+    #include <emmintrin.h>
+#endif
 #include "../Global.hpp"
 #include "../Magic.hpp"
 #include "../Memory.hpp"
@@ -100,6 +103,259 @@ KANZI_ALWAYS_INLINE uint64 FSDCodec::unzigzagSwar64(uint64 v)
 KANZI_ALWAYS_INLINE uint64 FSDCodec::addBytesSwar64(uint64 a, uint64 b)
 {
     return ((a & SWAR_MASK_7F) + (b & SWAR_MASK_7F)) ^ ((a ^ b) & SWAR_MASK_80);
+}
+
+#if defined(USE_INTRINSICS) && defined(__SSE2__)
+static KANZI_ALWAYS_INLINE __m128i unzigzagSse2(__m128i v)
+{
+    const __m128i lsb = _mm_and_si128(v, _mm_set1_epi8(1));
+    const __m128i sign = _mm_sub_epi8(_mm_setzero_si128(), lsb);
+    const __m128i shr = _mm_and_si128(_mm_srli_epi16(v, 1), _mm_set1_epi8(0x7F));
+    return _mm_xor_si128(shr, sign);
+}
+#else
+// Transpose an 8x8 byte matrix held in 64-bit rows (portable C++98, built from 32-bit literals).
+static KANZI_ALWAYS_INLINE void transpose8x8Bytes(uint64& r0, uint64& r1, uint64& r2, uint64& r3,
+                                                  uint64& r4, uint64& r5, uint64& r6, uint64& r7)
+{
+    const uint64 m1 = (uint64(0x00FF00FFu) << 32) | uint64(0x00FF00FFu);
+    uint64 t;
+    t = ((r0 >> 8) ^ r1) & m1; r0 ^= t << 8; r1 ^= t;
+    t = ((r2 >> 8) ^ r3) & m1; r2 ^= t << 8; r3 ^= t;
+    t = ((r4 >> 8) ^ r5) & m1; r4 ^= t << 8; r5 ^= t;
+    t = ((r6 >> 8) ^ r7) & m1; r6 ^= t << 8; r7 ^= t;
+    const uint64 m2 = (uint64(0x0000FFFFu) << 32) | uint64(0x0000FFFFu);
+    t = ((r0 >> 16) ^ r2) & m2; r0 ^= t << 16; r2 ^= t;
+    t = ((r1 >> 16) ^ r3) & m2; r1 ^= t << 16; r3 ^= t;
+    t = ((r4 >> 16) ^ r6) & m2; r4 ^= t << 16; r6 ^= t;
+    t = ((r5 >> 16) ^ r7) & m2; r5 ^= t << 16; r7 ^= t;
+    const uint64 m3 = uint64(0xFFFFFFFFu);
+    t = ((r0 >> 32) ^ r4) & m3; r0 ^= t << 32; r4 ^= t;
+    t = ((r1 >> 32) ^ r5) & m3; r1 ^= t << 32; r5 ^= t;
+    t = ((r2 >> 32) ^ r6) & m3; r2 ^= t << 32; r6 ^= t;
+    t = ((r3 >> 32) ^ r7) & m3; r3 ^= t << 32; r7 ^= t;
+}
+#endif
+
+// Single-pass multi-lane bucketed delta decode so dst is written sequentially once per tile.
+void FSDCodec::inverseBucketedDelta(const kanzi::byte src[], kanzi::byte dst[], int dataLength, int dist, int& srcIdx)
+{
+    const int bucketLength = 1 << 15;
+    const int tileLength = dist * bucketLength;
+
+    for (int tileStart = 0; tileStart < dataLength; tileStart += tileLength) {
+        const int tileEnd = tileStart + min(tileLength, dataLength - tileStart);
+        const int firstStart = tileStart + ((tileStart == 0) ? dist : 0);
+
+        if (dist == 8) {
+            const kanzi::byte* ins[8];
+
+            for (int lane = 0; lane < 8; lane++) {
+                ins[lane] = &src[srcIdx];
+                const int fp = firstStart + lane;
+                srcIdx += (fp < tileEnd) ? ((tileEnd - 1 - fp) / 8 + 1) : 0;
+            }
+
+            int pos = firstStart;
+            int oi = 0;
+
+            if (pos < tileEnd) {
+#if defined(USE_INTRINSICS) && defined(__SSE2__)
+                __m128i prev = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&dst[pos - 8]));
+
+                // Read 8 bytes per lane, transpose 8x8 into 8 records, and prefix-sum in pairs.
+                for (; pos + 64 <= tileEnd; pos += 64, oi += 8) {
+                    const __m128i l0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[0][oi]));
+                    const __m128i l1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[1][oi]));
+                    const __m128i l2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[2][oi]));
+                    const __m128i l3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[3][oi]));
+                    const __m128i l4 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[4][oi]));
+                    const __m128i l5 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[5][oi]));
+                    const __m128i l6 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[6][oi]));
+                    const __m128i l7 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[7][oi]));
+                    const __m128i u01 = unzigzagSse2(_mm_unpacklo_epi8(l0, l1));
+                    const __m128i u23 = unzigzagSse2(_mm_unpacklo_epi8(l2, l3));
+                    const __m128i u45 = unzigzagSse2(_mm_unpacklo_epi8(l4, l5));
+                    const __m128i u67 = unzigzagSse2(_mm_unpacklo_epi8(l6, l7));
+                    const __m128i q0123Lo = _mm_unpacklo_epi16(u01, u23);
+                    const __m128i q0123Hi = _mm_unpackhi_epi16(u01, u23);
+                    const __m128i q4567Lo = _mm_unpacklo_epi16(u45, u67);
+                    const __m128i q4567Hi = _mm_unpackhi_epi16(u45, u67);
+                    const __m128i r01 = _mm_unpacklo_epi32(q0123Lo, q4567Lo);
+                    const __m128i r23 = _mm_unpackhi_epi32(q0123Lo, q4567Lo);
+                    const __m128i r45 = _mm_unpacklo_epi32(q0123Hi, q4567Hi);
+                    const __m128i r67 = _mm_unpackhi_epi32(q0123Hi, q4567Hi);
+                    const __m128i p01 = _mm_add_epi8(r01, _mm_slli_si128(r01, 8));
+                    const __m128i p23 = _mm_add_epi8(r23, _mm_slli_si128(r23, 8));
+                    const __m128i p45 = _mm_add_epi8(r45, _mm_slli_si128(r45, 8));
+                    const __m128i p67 = _mm_add_epi8(r67, _mm_slli_si128(r67, 8));
+                    const __m128i o01 = _mm_add_epi8(p01, _mm_unpacklo_epi64(prev, prev));
+                    const __m128i o23 = _mm_add_epi8(p23, _mm_unpackhi_epi64(o01, o01));
+                    const __m128i o45 = _mm_add_epi8(p45, _mm_unpackhi_epi64(o23, o23));
+                    const __m128i o67 = _mm_add_epi8(p67, _mm_unpackhi_epi64(o45, o45));
+                    prev = _mm_srli_si128(o67, 8);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos +  0]), o01);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos + 16]), o23);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos + 32]), o45);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos + 48]), o67);
+                }
+
+                uint64 prev64;
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(&prev64), prev);
+#else
+                uint64 prev64 = uint64(LittleEndian::readLong64(&dst[pos - 8]));
+
+                // Portable 8x8 transpose + SWAR64 avoids 7 redundant strided passes over dst.
+                for (; pos + 64 <= tileEnd; pos += 64, oi += 8) {
+                    uint64 r0 = uint64(LittleEndian::readLong64(&ins[0][oi]));
+                    uint64 r1 = uint64(LittleEndian::readLong64(&ins[1][oi]));
+                    uint64 r2 = uint64(LittleEndian::readLong64(&ins[2][oi]));
+                    uint64 r3 = uint64(LittleEndian::readLong64(&ins[3][oi]));
+                    uint64 r4 = uint64(LittleEndian::readLong64(&ins[4][oi]));
+                    uint64 r5 = uint64(LittleEndian::readLong64(&ins[5][oi]));
+                    uint64 r6 = uint64(LittleEndian::readLong64(&ins[6][oi]));
+                    uint64 r7 = uint64(LittleEndian::readLong64(&ins[7][oi]));
+                    transpose8x8Bytes(r0, r1, r2, r3, r4, r5, r6, r7);
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r0)); LittleEndian::writeLong64(&dst[pos +  0], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r1)); LittleEndian::writeLong64(&dst[pos +  8], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r2)); LittleEndian::writeLong64(&dst[pos + 16], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r3)); LittleEndian::writeLong64(&dst[pos + 24], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r4)); LittleEndian::writeLong64(&dst[pos + 32], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r5)); LittleEndian::writeLong64(&dst[pos + 40], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r6)); LittleEndian::writeLong64(&dst[pos + 48], int64(prev64));
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(r7)); LittleEndian::writeLong64(&dst[pos + 56], int64(prev64));
+                }
+#endif
+                for (; pos + 8 <= tileEnd; pos += 8, oi++) {
+                    const uint64 v = uint64(uint8(ins[0][oi]))       | (uint64(uint8(ins[1][oi])) << 8)  |
+                                     (uint64(uint8(ins[2][oi])) << 16) | (uint64(uint8(ins[3][oi])) << 24) |
+                                     (uint64(uint8(ins[4][oi])) << 32) | (uint64(uint8(ins[5][oi])) << 40) |
+                                     (uint64(uint8(ins[6][oi])) << 48) | (uint64(uint8(ins[7][oi])) << 56);
+                    prev64 = addBytesSwar64(prev64, unzigzagSwar64(v));
+                    LittleEndian::writeLong64(&dst[pos], int64(prev64));
+                }
+            }
+
+            for (int lane = 0; pos < tileEnd; pos++, lane++)
+                dst[pos] = kanzi::byte(int(dst[pos - 8]) + int(ZIGZAG2[uint8(ins[lane][oi])]));
+
+            continue;
+        }
+
+#if defined(USE_INTRINSICS) && defined(__SSE2__)
+        if (dist == 4) {
+            const kanzi::byte* ins[4];
+
+            for (int lane = 0; lane < 4; lane++) {
+                ins[lane] = &src[srcIdx];
+                const int fp = firstStart + lane;
+                srcIdx += (fp < tileEnd) ? ((tileEnd - 1 - fp) / 4 + 1) : 0;
+            }
+
+            int pos = firstStart;
+            int oi = 0;
+
+            if (pos < tileEnd) {
+                __m128i prev = _mm_set1_epi32(int(uint32(LittleEndian::readInt32(&dst[pos - 4]))));
+
+                // Read 8 bytes per lane (8 records = 32 bytes) and prefix-sum 4 records per __m128i.
+                for (; pos + 32 <= tileEnd; pos += 32, oi += 8) {
+                    const __m128i l0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[0][oi]));
+                    const __m128i l1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[1][oi]));
+                    const __m128i l2 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[2][oi]));
+                    const __m128i l3 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[3][oi]));
+                    const __m128i u01 = unzigzagSse2(_mm_unpacklo_epi8(l0, l1));
+                    const __m128i u23 = unzigzagSse2(_mm_unpacklo_epi8(l2, l3));
+                    __m128i x0 = _mm_unpacklo_epi16(u01, u23);
+                    __m128i x1 = _mm_unpackhi_epi16(u01, u23);
+                    x0 = _mm_add_epi8(x0, _mm_slli_si128(x0, 4));
+                    x0 = _mm_add_epi8(x0, _mm_slli_si128(x0, 8));
+                    x0 = _mm_add_epi8(x0, prev);
+                    prev = _mm_shuffle_epi32(x0, 0xFF);
+                    x1 = _mm_add_epi8(x1, _mm_slli_si128(x1, 4));
+                    x1 = _mm_add_epi8(x1, _mm_slli_si128(x1, 8));
+                    x1 = _mm_add_epi8(x1, prev);
+                    prev = _mm_shuffle_epi32(x1, 0xFF);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos +  0]), x0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos + 16]), x1);
+                }
+            }
+
+            for (int lane = 0; pos < tileEnd; pos++, lane++)
+                dst[pos] = kanzi::byte(int(dst[pos - 4]) + int(ZIGZAG2[uint8(ins[lane & 3][oi + (lane >> 2)])]));
+
+            continue;
+        }
+
+        if (dist == 2) {
+            const kanzi::byte* ins[2];
+
+            for (int lane = 0; lane < 2; lane++) {
+                ins[lane] = &src[srcIdx];
+                const int fp = firstStart + lane;
+                srcIdx += (fp < tileEnd) ? ((tileEnd - 1 - fp) / 2 + 1) : 0;
+            }
+
+            int pos = firstStart;
+            int oi = 0;
+
+            if (pos < tileEnd) {
+                __m128i prev = _mm_set1_epi16(short(uint16(LittleEndian::readInt16(&dst[pos - 2]))));
+
+                // Read 8 bytes per lane (8 records = 16 bytes) and prefix-sum across the vector.
+                for (; pos + 16 <= tileEnd; pos += 16, oi += 8) {
+                    const __m128i l0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[0][oi]));
+                    const __m128i l1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&ins[1][oi]));
+                    __m128i x = unzigzagSse2(_mm_unpacklo_epi8(l0, l1));
+                    x = _mm_add_epi8(x, _mm_slli_si128(x, 2));
+                    x = _mm_add_epi8(x, _mm_slli_si128(x, 4));
+                    x = _mm_add_epi8(x, _mm_slli_si128(x, 8));
+                    x = _mm_add_epi8(x, prev);
+                    prev = _mm_shuffle_epi32(_mm_shufflehi_epi16(x, 0xFF), 0xFF);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(&dst[pos]), x);
+                }
+            }
+
+            for (int lane = 0; pos < tileEnd; pos++, lane++)
+                dst[pos] = kanzi::byte(int(dst[pos - 2]) + int(ZIGZAG2[uint8(ins[lane & 1][oi + (lane >> 1)])]));
+
+            continue;
+        }
+#endif
+
+        // Generic per-lane path (non-SSE2 dist 2/4, or crafted v7+ streams with dist 1/3/16).
+        for (int lane = 0; lane < dist; lane++) {
+            const int firstPos = firstStart + lane;
+
+            if (firstPos >= tileEnd)
+                continue;
+
+            // Keep the lane running sum in a local variable instead of re-reading dst[pos - dist].
+            uint8 acc = uint8(dst[firstPos - dist]);
+            int pos = firstPos;
+
+            for (; pos + 3 * dist < tileEnd; pos += 4 * dist) {
+                const int8 d0 = ZIGZAG2[uint8(src[srcIdx + 0])];
+                const int8 d1 = ZIGZAG2[uint8(src[srcIdx + 1])];
+                const int8 d2 = ZIGZAG2[uint8(src[srcIdx + 2])];
+                const int8 d3 = ZIGZAG2[uint8(src[srcIdx + 3])];
+                srcIdx += 4;
+                acc = uint8(acc + d0);
+                dst[pos] = kanzi::byte(acc);
+                acc = uint8(acc + d1);
+                dst[pos + dist] = kanzi::byte(acc);
+                acc = uint8(acc + d2);
+                dst[pos + 2 * dist] = kanzi::byte(acc);
+                acc = uint8(acc + d3);
+                dst[pos + 3 * dist] = kanzi::byte(acc);
+            }
+
+            for (; pos < tileEnd; pos += dist) {
+                acc = uint8(acc + ZIGZAG2[uint8(src[srcIdx++])]);
+                dst[pos] = kanzi::byte(acc);
+            }
+        }
+    }
 }
 
 // Read 4 bytes at a time in little-endian order so lag 1..3 shifts stay endian-independent.
@@ -264,10 +520,13 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     if (output._length - output._index < getMaxEncodedLength(count))
         return false;
 
-    if (_pCtx != nullptr) {
-        Global::DataType dt = (Global::DataType) _pCtx->getInt("dataType", Global::UNDEFINED);
+    Global::DataType dt = Global::UNDEFINED;
 
-        if ((dt != Global::UNDEFINED) && (dt != Global::MULTIMEDIA) && (dt != Global::BIN))
+    if (_pCtx != nullptr) {
+        dt = (Global::DataType) _pCtx->getInt("dataType", Global::UNDEFINED);
+
+        if ((dt != Global::UNDEFINED) && (dt != Global::MULTIMEDIA) &&
+            (dt != Global::BIN) && (dt != Global::NUMERIC))
             return false;
     }
 
@@ -307,7 +566,7 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
 
     // If not better, quick exit
     if (ent[minIdx] >= ent[0]) {
-        if (_pCtx != nullptr)
+        if ((_pCtx != nullptr) && (dt == Global::UNDEFINED))
             _pCtx->putInt("dataType", Global::detectSimpleType(3 * count10, histo[0]));
 
         return false;
@@ -353,31 +612,96 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     // Count into two separate rows (histo[1] and histo[2]) so repeated identical bytes
     // do not update the same counter back-to-back, and leave histo[0] intact if we reject.
     memset(&histo[1][0], 0, sizeof(uint) * 2 * 256);
-    const kanzi::byte* out1 = &dst[count5 * 1];
-    const kanzi::byte* out2 = &dst[count5 * 3];
-    int oi = 0;
+    int sampleCount = 0;
 
-    for (; oi + 4 <= count10; oi += 4) {
-        const uint32 v1 = uint32(LittleEndian::readInt32(&out1[oi]));
-        const uint32 v2 = uint32(LittleEndian::readInt32(&out2[oi]));
-        histo[1][uint8(v1)]++;        histo[2][uint8(v1 >> 8)]++;
-        histo[1][uint8(v1 >> 16)]++;  histo[2][uint8(v1 >> 24)]++;
-        histo[1][uint8(v2)]++;        histo[2][uint8(v2 >> 8)]++;
-        histo[1][uint8(v2 >> 16)]++;  histo[2][uint8(v2 >> 24)]++;
+    if (bucketed == true) {
+        // Bucketed output groups each phase into contiguous 32 KiB lanes per tile, so two
+        // raw windows in dst can skip or overweight lanes when count10 < tileLength.
+        const int bucketLength = 1 << 15;
+        const int tileLength = dist * bucketLength;
+        const int fullTiles = srcEnd / tileLength;
+        int tiles[2];
+        int nTiles = 1;
+
+        if (fullTiles >= 2) {
+            // Sample two distant full tiles (at ~25% and ~75%) to capture variation across the block.
+            tiles[0] = fullTiles / 4;
+            tiles[1] = (3 * fullTiles) / 4;
+            nTiles = 2;
+        }
+        else {
+            // Small block (< 2 full tiles): fall back to tile 0 (may be partial).
+            tiles[0] = 0;
+        }
+
+        // Cap total sampled bytes at count5 (20%), split evenly across chosen tiles and lanes.
+        const int perTileBudget = count5 / nTiles;
+
+        for (int t = 0; t < nTiles; t++) {
+            const int tileStart = tiles[t] * tileLength;
+            const int tileEnd = tileStart + min(tileLength, srcEnd - tileStart);
+            // Tile 0 skips the first dist bytes copied verbatim right after the 2-byte header.
+            const int firstStart = tileStart + ((tileStart == 0) ? dist : 0);
+            // Use the shortest lane length in this tile so every lane contributes the exact same count.
+            const int minLaneLen = (tileEnd - firstStart) / dist;
+            const int win = min(minLaneLen, perTileBudget / dist);
+
+            if (win <= 0)
+                continue;
+
+            // Output offset of tileStart in dst is 2 + firstStart (header + verbatim prefix on tile 0).
+            int cur = 2 + firstStart;
+
+            for (int lane = 0; lane < dist; lane++) {
+                const kanzi::byte* lanePtr = &dst[cur];
+                int oi = 0;
+
+                for (; oi + 4 <= win; oi += 4) {
+                    const uint32 v = uint32(LittleEndian::readInt32(&lanePtr[oi]));
+                    histo[1][uint8(v)]++;        histo[2][uint8(v >> 8)]++;
+                    histo[1][uint8(v >> 16)]++;  histo[2][uint8(v >> 24)]++;
+                }
+
+                for (; oi < win; oi++)
+                    histo[1][int(lanePtr[oi])]++;
+
+                // Advance cur by this lane's exact length (may be 1 byte longer than minLaneLen in a partial tile).
+                const int fp = firstStart + lane;
+                cur += (fp < tileEnd) ? ((tileEnd - 1 - fp) / dist + 1) : 0;
+                sampleCount += win;
+            }
+        }
     }
+    else {
+        // Interleaved output mixes all lanes uniformly, so two contiguous count10 windows are unbiased.
+        const kanzi::byte* out1 = &dst[count5 * 1];
+        const kanzi::byte* out2 = &dst[count5 * 3];
+        int oi = 0;
 
-    for (; oi < count10; oi++) {
-        histo[1][int(out1[oi])]++;
-        histo[2][int(out2[oi])]++;
+        for (; oi + 4 <= count10; oi += 4) {
+            const uint32 v1 = uint32(LittleEndian::readInt32(&out1[oi]));
+            const uint32 v2 = uint32(LittleEndian::readInt32(&out2[oi]));
+            histo[1][uint8(v1)]++;        histo[2][uint8(v1 >> 8)]++;
+            histo[1][uint8(v1 >> 16)]++;  histo[2][uint8(v1 >> 24)]++;
+            histo[1][uint8(v2)]++;        histo[2][uint8(v2 >> 8)]++;
+            histo[1][uint8(v2 >> 16)]++;  histo[2][uint8(v2 >> 24)]++;
+        }
+
+        for (; oi < count10; oi++) {
+            histo[1][int(out1[oi])]++;
+            histo[2][int(out2[oi])]++;
+        }
+
+        sampleCount = count5;
     }
 
     for (int b = 0; b < 256; b++)
         histo[1][b] += histo[2][b];
 
-    const int entropy = Global::computeOrder0Entropy1024(count5, histo[1]);
+    const int entropy = Global::computeOrder0Entropy1024(sampleCount, histo[1]);
 
     if (entropy * 100 >= ent[0] * 99) {
-        if (_pCtx != nullptr)
+        if ((_pCtx != nullptr) && (dt == Global::UNDEFINED))
             _pCtx->putInt("dataType", Global::detectSimpleType(3 * count10, histo[0]));
 
         return false;
@@ -512,41 +836,7 @@ bool FSDCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
         const int tileLength = dist * bucketLength;
 
         if (coding == DELTA_CODING) {
-            for (int tileStart = 0; tileStart < dataLength; tileStart += tileLength) {
-                const int tileEnd = tileStart + min(tileLength, dataLength - tileStart);
-
-                for (int lane = 0; lane < dist; lane++) {
-                    const int firstPos = tileStart + lane + ((tileStart == 0) ? dist : 0);
-
-                    if (firstPos >= tileEnd)
-                        continue;
-
-                    // Keep the lane running sum in a local variable instead of re-reading dst[pos - dist].
-                    uint8 acc = uint8(dst[firstPos - dist]);
-                    int pos = firstPos;
-
-                    for (; pos + 3 * dist < tileEnd; pos += 4 * dist) {
-                        const int8 d0 = ZIGZAG2[uint8(src[srcIdx + 0])];
-                        const int8 d1 = ZIGZAG2[uint8(src[srcIdx + 1])];
-                        const int8 d2 = ZIGZAG2[uint8(src[srcIdx + 2])];
-                        const int8 d3 = ZIGZAG2[uint8(src[srcIdx + 3])];
-                        srcIdx += 4;
-                        acc = uint8(acc + d0);
-                        dst[pos] = kanzi::byte(acc);
-                        acc = uint8(acc + d1);
-                        dst[pos + dist] = kanzi::byte(acc);
-                        acc = uint8(acc + d2);
-                        dst[pos + 2 * dist] = kanzi::byte(acc);
-                        acc = uint8(acc + d3);
-                        dst[pos + 3 * dist] = kanzi::byte(acc);
-                    }
-
-                    for (; pos < tileEnd; pos += dist) {
-                        acc = uint8(acc + ZIGZAG2[uint8(src[srcIdx++])]);
-                        dst[pos] = kanzi::byte(acc);
-                    }
-                }
-            }
+            inverseBucketedDelta(src, dst, dataLength, dist, srcIdx);
         }
         else {
             for (int tileStart = 0; tileStart < dataLength; tileStart += tileLength) {
