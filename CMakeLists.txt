@@ -89,6 +89,7 @@ set(LIB_COMMON_SOURCES
     ${SRC_DIR}/transform/SBRT.cpp
     ${SRC_DIR}/transform/BWTBlockCodec.cpp
     ${SRC_DIR}/transform/LZCodec.cpp
+    ${SRC_DIR}/transform/LXFCodec.cpp
     ${SRC_DIR}/transform/FSDCodec.cpp
     ${SRC_DIR}/transform/ROLZCodec.cpp
     ${SRC_DIR}/transform/RLT.cpp
