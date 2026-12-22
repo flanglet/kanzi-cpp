@@ -957,6 +957,77 @@ static int testTransformCapacityValidation()
     }
 
     {
+        SRT tf;
+        kanzi::byte srtSrc[32];
+        kanzi::byte srtDst[2048];
+        memset(srtSrc, 0, sizeof(srtSrc));
+        SliceArray<kanzi::byte> input(srtSrc, 32, 16);
+        SliceArray<kanzi::byte> output(srtDst, int(sizeof(srtDst)), 0);
+
+        if ((tf.forward(input, output, 32) != false) || (input._index != 16) || (output._index != 0)) {
+            cout << "SRT should reject oversized remaining input count" << endl;
+            return 1;
+        }
+    }
+
+    {
+        RLT tf;
+        kanzi::byte rltSrc[32];
+        kanzi::byte rltDst[128];
+        memset(rltSrc, 0, sizeof(rltSrc));
+        SliceArray<kanzi::byte> input(rltSrc, 32, 16);
+        SliceArray<kanzi::byte> output(rltDst, int(sizeof(rltDst)), 0);
+
+        if ((tf.forward(input, output, 32) != false) || (input._index != 16) || (output._index != 0)) {
+            cout << "RLT should reject oversized remaining input count" << endl;
+            return 1;
+        }
+    }
+
+    {
+        Context aliasCtx(ctx);
+        AliasCodec tf(aliasCtx);
+        kanzi::byte aliasSrc[1024];
+        kanzi::byte aliasDst[2048];
+        memset(aliasSrc, 0, sizeof(aliasSrc));
+        SliceArray<kanzi::byte> input(aliasSrc, 1024, 1);
+        SliceArray<kanzi::byte> output(aliasDst, int(sizeof(aliasDst)), 0);
+
+        if ((tf.forward(input, output, 1024) != false) || (input._index != 1) || (output._index != 0)) {
+            cout << "AliasCodec should reject oversized remaining input count" << endl;
+            return 1;
+        }
+    }
+
+    {
+        EXECodec tf;
+        kanzi::byte exeSrc[16];
+        kanzi::byte exeDst[128];
+        memset(exeSrc, 0, sizeof(exeSrc));
+        SliceArray<kanzi::byte> input(exeSrc, 16, 1);
+        SliceArray<kanzi::byte> output(exeDst, int(sizeof(exeDst)), 0);
+
+        if ((tf.forward(input, output, 16) != false) || (input._index != 1) || (output._index != 0)) {
+            cout << "EXECodec should reject oversized remaining input count" << endl;
+            return 1;
+        }
+    }
+
+    {
+        ROLZCodec tf;
+        kanzi::byte rolzSrc[16];
+        kanzi::byte rolzDst[128];
+        memset(rolzSrc, 0, sizeof(rolzSrc));
+        SliceArray<kanzi::byte> input(rolzSrc, 16, 1);
+        SliceArray<kanzi::byte> output(rolzDst, int(sizeof(rolzDst)), 0);
+
+        if ((tf.forward(input, output, 16) != false) || (input._index != 1) || (output._index != 0)) {
+            cout << "ROLZCodec should reject oversized remaining input count" << endl;
+            return 1;
+        }
+    }
+
+    {
         BWT tf;
         SliceArray<kanzi::byte> input(src, 1, 0);
         SliceArray<kanzi::byte> output(dst, 2, 0);
@@ -1543,6 +1614,27 @@ static int testOverlappingTransformCopies()
 
         if ((memcmp(buf, expected, 6) != 0) || (input._index != 4) || (output._index != 5)) {
             cout << "TransformSequence overlapping copy corrupted data" << endl;
+            return 1;
+        }
+    }
+
+    {
+        Transform<kanzi::byte>* transforms[8] = {
+            new NullTransform(), nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr
+        };
+        TransformSequence<kanzi::byte> seq(transforms);
+        kanzi::byte src[64];
+        kanzi::byte dst[8];
+        memset(src, 0x5A, sizeof(src));
+        memset(dst, 0xA5, sizeof(dst));
+        SliceArray<kanzi::byte> input(src, 64, 0);
+        SliceArray<kanzi::byte> output(dst, 8, 0);
+
+        if ((seq.forward(input, output, 64) != false) ||
+            (input._index != 0) || (output._index != 0) ||
+            (seq.getSkipFlags() != SKIP_MASK)) {
+            cout << "TransformSequence small output check failed" << endl;
             return 1;
         }
     }

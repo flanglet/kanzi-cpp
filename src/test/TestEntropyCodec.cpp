@@ -15,9 +15,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <time.h>
 #include <vector>
 #include "../types.hpp"
+#include "../BitStreamException.hpp"
 #include "../util/strings.hpp"
 #include "../entropy/HuffmanEncoder.hpp"
 #include "../entropy/RangeEncoder.hpp"
@@ -90,7 +92,7 @@ static string shrinkFPAQDeclaredSize(const string& data)
     return mutated.str();
 }
 
-static string zeroFPAQDeclaredSize(const string& data)
+static string zeroDeclaredPayloadSize(const string& data)
 {
     istringstream is(data);
     DefaultInputBitStream ibs(is, 16384);
@@ -200,31 +202,42 @@ static bool malformedEntropyIsRejected(const string& name, const string& data, u
 {
     istringstream is(data);
     DefaultInputBitStream ibs(is, 16384);
-    EntropyDecoder* ed = getDecoder(name, ibs);
+#if __cplusplus >= 201103L || (defined(_MSC_VER) && _MSC_VER >= 1600)
+    unique_ptr<EntropyDecoder> ed(getDecoder(name, ibs));
+#else
+    auto_ptr<EntropyDecoder> ed(getDecoder(name, ibs));
+#endif
 
-    if (ed == NULL)
-        return false;
+    if (ed.get() == NULL)
+        throw runtime_error("Cannot create decoder for " + name);
 
-    vector<kanzi::byte> decoded(size, kanzi::byte(0));
+    const uint guard = 32;
+    vector<kanzi::byte> decoded(size + 2 * guard, kanzi::byte(0xA5));
+    fill(decoded.begin() + guard, decoded.end() - guard, kanzi::byte(0));
+    bool rejected;
 
     try {
-        const int res = ed->decode(&decoded[0], 0, size);
-        ed->dispose();
-        delete ed;
-        ibs.close();
-        return res != int(size);
+        const int res = ed->decode(&decoded[0], guard, size);
+        rejected = res < int(size);
     }
-    catch (const exception&) {
-        delete ed;
+    catch (const BitStreamException& e) {
+        if ((e.error() != BitStreamException::INVALID_STREAM) &&
+            (e.error() != BitStreamException::END_OF_STREAM))
+            throw;
 
-        try {
-            ibs.close();
-        }
-        catch (const exception&) {
-        }
-
-        return true;
+        rejected = true;
     }
+
+    ed->dispose();
+    ed.reset();
+    ibs.close();
+
+    for (uint i = 0; i < guard; i++) {
+        if ((decoded[i] != kanzi::byte(0xA5)) || (decoded[guard + size + i] != kanzi::byte(0xA5)))
+            throw runtime_error(name + " decoder modified an output guard");
+    }
+
+    return rejected;
 }
 
 int testDeclaredPayloadConsumption()
@@ -290,7 +303,7 @@ int testFPAQZeroDeclaredSize()
         return 1;
     }
 
-    const string mutated = zeroFPAQDeclaredSize(encoded);
+    const string mutated = zeroDeclaredPayloadSize(encoded);
 
     if (mutated.empty()) {
         cout << "Could not mutate test payload for FPAQ" << endl;
@@ -303,6 +316,40 @@ int testFPAQZeroDeclaredSize()
     }
 
     cout << "FPAQ zero declared size test passed" << endl;
+    return 0;
+}
+
+int testANS1ShortFinalChunk()
+{
+    const uint chunkSize = 1024;
+    const uint order1ChunkSize = chunkSize << 8;
+
+    for (uint tail = 1; tail <= 3; tail++) {
+        const uint size = order1ChunkSize + tail;
+        vector<kanzi::byte> input(size, kanzi::byte(0xE7));
+        vector<kanzi::byte> decoded(size);
+
+        for (uint i = 0; i < tail; i++)
+            input[order1ChunkSize + i] = kanzi::byte(i + 1);
+
+        stringstream stream;
+        DefaultOutputBitStream obs(stream, 16384);
+        ANSRangeEncoder encoder(obs, 1, chunkSize);
+
+        if (encoder.encode(&input[0], 0, size) != int(size))
+            return 1;
+
+        obs.close();
+        stream.seekg(0);
+        DefaultInputBitStream ibs(stream, 16384);
+        ANSRangeDecoder decoder(ibs, 1, chunkSize);
+
+        if ((decoder.decode(&decoded[0], 0, size) != int(size)) || (decoded != input)) {
+            cout << "ANS1 round trip failed with " << tail << " trailing bytes" << endl;
+            return 1;
+        }
+    }
+
     return 0;
 }
 
@@ -478,6 +525,47 @@ static int testHuffmanOrder1()
     if (dec.decode(dst, 0, 32) != -1)
         return 1;
 
+    // Skewed distribution where Moffat-Katajainen exceeds MAX_SYMBOL_SIZE (12 bits):
+    // verify limitCodeLengths produces a complete Kraft-12 tree and round-trips cleanly.
+    {
+        vector<kanzi::byte> skewed;
+        skewed.reserve(16384);
+
+        // Fibonacci-like frequencies across 20 symbols to force raw code lengths > 12,
+        // padded with high-frequency symbols to fill a 16 KiB chunk.
+        uint f1 = 1, f2 = 1;
+
+        for (int s = 0; s < 18; s++) {
+            for (uint k = 0; k < f1 && skewed.size() < 16384; k++)
+                skewed.push_back(kanzi::byte(s));
+
+            const uint next = f1 + f2;
+            f1 = f2;
+            f2 = next;
+        }
+
+        while (skewed.size() < 16384)
+            skewed.push_back(kanzi::byte(18 + (skewed.size() & 1)));
+
+        const uint sz = uint(skewed.size());
+        vector<kanzi::byte> decoded(sz, kanzi::byte(0));
+        stringbuf sb;
+        iostream sio(&sb);
+        DefaultOutputBitStream sobs(sio, 16384);
+        HuffmanEncoder senc(sobs, 0);
+
+        if (senc.encode(&skewed[0], 0, sz) != int(sz))
+            return 1;
+
+        sobs.close();
+        sio.rdbuf()->pubseekpos(0);
+        DefaultInputBitStream sibs(sio, 16384);
+        HuffmanDecoder sdec(sibs, 0);
+
+        if ((sdec.decode(&decoded[0], 0, sz) != int(sz)) || (decoded != skewed))
+            return 1;
+    }
+
     cout << "Huffman order-1 boundary tests passed" << endl;
     return 0;
 }
@@ -499,7 +587,7 @@ static EntropyEncoder* getEncoder(string name, OutputBitStream& obs)
     if (name.compare("HUFFMAN1") == 0)
         return new HuffmanEncoder(obs, 1);
 
-    if (name.compare("ANS0") == 0)
+    if ((name.compare("ANS") == 0) || (name.compare("ANS0") == 0))
         return new ANSRangeEncoder(obs, 0);
 
     if (name.compare("ANS1") == 0)
@@ -535,7 +623,7 @@ static EntropyDecoder* getDecoder(string name, InputBitStream& ibs)
     if (name.compare("HUFFMAN1") == 0)
         return new HuffmanDecoder(ibs, 1);
 
-    if (name.compare("ANS0") == 0)
+    if ((name.compare("ANS") == 0) || (name.compare("ANS0") == 0))
         return new ANSRangeDecoder(ibs, 0);
 
     if (name.compare("ANS1") == 0)
@@ -552,6 +640,31 @@ static EntropyDecoder* getDecoder(string name, InputBitStream& ibs)
 
     cout << "No such entropy decoder: " << name << endl;
     return nullptr;
+}
+
+static int testCMEntropyPayloadBoundary()
+{
+    cout << endl
+         << "=== CM entropy payload boundary test ===" << endl;
+    const uint size = 1 << 16;
+    vector<kanzi::byte> values(size, kanzi::byte(0));
+    const string encoded = encodeEntropyPayload("CM", &values[0], size);
+
+    if (encoded.empty())
+        return 1;
+
+    const string mutated = zeroDeclaredPayloadSize(encoded);
+
+    if (mutated.empty())
+        return 2;
+
+    if (malformedEntropyIsRejected("CM", mutated, size) == false) {
+        cout << "Malformed CM entropy payload was accepted" << endl;
+        return 3;
+    }
+
+    cout << "CM entropy payload boundary test passed" << endl;
+    return 0;
 }
 
 int testEntropyCodecCorrectness(const string& name)
@@ -856,6 +969,70 @@ int testCMEntropyBufferGrowth()
     return 0;
 }
 
+static int verifyNormalizedCase(const vector<uint>& initialFreqs, uint totalFreq, uint scale, const char* label)
+{
+    uint freqs[256] = { 0 };
+    uint alphabet[256] = { 0 };
+    const int length = int(initialFreqs.size());
+
+    for (int i = 0; i < length; i++)
+        freqs[i] = initialFreqs[i];
+
+    const int alphabetSize = EntropyUtils::normalizeFrequencies(freqs, alphabet, length, totalFreq, scale);
+    uint sum = 0;
+
+    for (int i = 0; i < alphabetSize; i++) {
+        const uint sym = alphabet[i];
+
+        if (freqs[sym] == 0) {
+            cout << label << ": zero frequency in alphabet for symbol " << sym << endl;
+            return 1;
+        }
+
+        sum += freqs[sym];
+    }
+
+    if (sum != scale) {
+        cout << label << ": sum mismatch (" << sum << " != " << scale << ")" << endl;
+        return 2;
+    }
+
+    return 0;
+}
+
+static int testNormalizeFrequenciesEdgeCases()
+{
+    cout << endl
+         << "=== normalizeFrequencies edge-case test ===" << endl;
+
+    // 1. Excess larger than freqs[idxMax] after 5 rounds: 250 * (f=1) + 6 * (f=1000), scale = 256.
+    vector<uint> case1(256, 1);
+
+    for (int i = 250; i < 256; i++)
+        case1[i] = 1000;
+
+    if (verifyNormalizedCase(case1, 250 + 6000, 256, "excess-spill") != 0)
+        return 1;
+
+    // 2. Excess where every scaled frequency is <= 2: 156 * (f=1) + 100 * (f=3), scale = 256.
+    vector<uint> case2(256, 1);
+
+    for (int i = 156; i < 256; i++)
+        case2[i] = 3;
+
+    if (verifyNormalizedCase(case2, 156 + 300, 256, "excess-all-le-2") != 0)
+        return 2;
+
+    // 3. Deficit where every scaled frequency is <= 2: 200 * (f=100), scale = 401.
+    vector<uint> case3(200, 100);
+
+    if (verifyNormalizedCase(case3, 20000, 401, "deficit-all-le-2") != 0)
+        return 3;
+
+    cout << "normalizeFrequencies edge-case test passed" << endl;
+    return 0;
+}
+
 #ifdef __GNUG__
 int main(int argc, const char* argv[])
 #else
@@ -865,11 +1042,14 @@ int TestEntropyCodec_main(int argc, const char* argv[])
     int res = 0;
 
     try {
+        res |= testNormalizeFrequenciesEdgeCases();
         res |= testExpGolombUnsignedRoundTrip();
         res |= testCMEntropyBufferGrowth();
+        res |= testCMEntropyPayloadBoundary();
         res |= testDeclaredPayloadConsumption();
         res |= testFPAQZeroDeclaredSize();
         res |= testANS1MissingContext();
+        res |= testANS1ShortFinalChunk();
         res |= testHuffmanFragmentedRoundTrip();
         res |= testHuffmanOrder1();
         vector<string> codecs;

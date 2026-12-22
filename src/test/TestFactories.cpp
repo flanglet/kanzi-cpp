@@ -101,6 +101,9 @@ static int testTransformFactory()
     ASSERT_TRUE(TransformFactory<kanzi::byte>::getName(
         TransformFactory<kanzi::byte>::getType("lzf")) == "LZF",
         "LZF transform name must round-trip");
+    ASSERT_TRUE(TransformFactory<kanzi::byte>::getName(
+        TransformFactory<kanzi::byte>::getType("frzrlt")) == "FRZRLT",
+        "FRZRLT transform name must round-trip");
 
     {
         Context ctx;
@@ -179,6 +182,15 @@ static int testEntropyFactories()
             "HUFFMAN and HUFFMAN0 must select the order-0 encoder");
         ASSERT_TRUE(EntropyDecoderFactory::getType(huffman0Names[i]) == EntropyDecoderFactory::HUFFMAN0_TYPE,
             "HUFFMAN and HUFFMAN0 must select the order-0 decoder");
+    }
+
+    const char* ans0Names[] = { "ANS", "ANS0", "ans", "ans0" };
+
+    for (uint i = 0; i < sizeof(ans0Names) / sizeof(ans0Names[0]); i++) {
+        ASSERT_TRUE(EntropyEncoderFactory::getType(ans0Names[i]) == EntropyEncoderFactory::ANS0_TYPE,
+            "ANS and ANS0 must select the order-0 encoder");
+        ASSERT_TRUE(EntropyDecoderFactory::getType(ans0Names[i]) == EntropyDecoderFactory::ANS0_TYPE,
+            "ANS and ANS0 must select the order-0 decoder");
     }
 
     ASSERT_TRUE(string(EntropyEncoderFactory::getName(EntropyEncoderFactory::HUFFMAN0_TYPE)) == "HUFFMAN",
