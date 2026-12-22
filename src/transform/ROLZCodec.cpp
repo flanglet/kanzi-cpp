@@ -340,8 +340,9 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     int startChunk = 0;
     const int litBufSize = getMaxEncodedLength(sizeChunk);
     const int lenBufSize = sizeChunk / 5;
-    const int mIdxBufSize = sizeChunk / 4;
-    const int tkBufSize = sizeChunk / 4;
+    // With _minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+    const int mIdxBufSize = sizeChunk / 3;
+    const int tkBufSize = sizeChunk / 3 + 1;
     kanzi::byte* arena = new kanzi::byte[size_t(litBufSize) + lenBufSize + mIdxBufSize + tkBufSize];
     SliceArray<kanzi::byte> litBuf(&arena[0], litBufSize);
     SliceArray<kanzi::byte> lenBuf(&arena[litBufSize], lenBufSize);
@@ -627,8 +628,9 @@ bool ROLZCodec1::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     _maskChecks = uint8(_posChecks - 1);
 
     const int litBufSize = sizeChunk;
-    const int mIdxBufSize = sizeChunk / 4;
-    const int tkBufSize = sizeChunk / 4;
+    // With _minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+    const int mIdxBufSize = sizeChunk / 3;
+    const int tkBufSize = sizeChunk / 3 + 1;
     const int lenBufSize = sizeChunk / 5;
     // Pad the length buffer so readLength() can safely read up to 4 bytes
     // after the logical end once the first byte has been validated.
