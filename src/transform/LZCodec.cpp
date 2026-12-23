@@ -1505,6 +1505,7 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
     int anchor = 0;
     int encoded = 5;
     int repeat = 0;
+    int repStreak = 0;
     int misses = 0;
 
     while (pos < srcEnd - MIN_MATCH) {
@@ -1562,6 +1563,7 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             }
 
             if (ref < 0) {
+                // No good candidate
                 pos = pos + 1 + (misses >> 5);
                 misses++;
                 continue;
@@ -1702,6 +1704,7 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             // Repeat match token 0011MMMM: reuse the last match distance.
             // The fixed prefix is a type marker, not encoded distance bits.
             dst[encoded++] = byte(0x30 | lenNibble);
+            repStreak++;
         }
         else {
             // Pack (distance - 8): low two bits in DD, remaining bits in
@@ -1713,27 +1716,38 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             LittleEndian::writeInt32(&dst[encoded], int32(packed));
             encoded += width + 1;
             repeat = distance;
+            repStreak = 0;
         }
 
         encoded += (lenNibble == 15) ? writeLength(&dst[encoded], lenExtra - 15) : 0;
         anchor = pos + length;
-        const uint64 startWord = uint64(LittleEndian::readLong64(&src[pos + 2]));
-        storeHash<USE_TAG>(hashes, startWord, hashShift, tagShift, pos + 2);
-        storeHash<USE_TAG>(hashes, startWord >> 8, hashShift, tagShift, pos + 3);
-        storeHash<USE_TAG>(hashes, startWord >> 16, hashShift, tagShift, pos + 4);
 
-        if (length > 10) {
-            const int step = 6 + (length >> 5);
+        if (repStreak <= 2) {
+            const uint64 startWord = uint64(LittleEndian::readLong64(&src[pos + 2]));
+            storeHash<USE_TAG>(hashes, startWord, hashShift, tagShift, pos + 2);
+            storeHash<USE_TAG>(hashes, startWord >> 8, hashShift, tagShift, pos + 3);
+            storeHash<USE_TAG>(hashes, startWord >> 16, hashShift, tagShift, pos + 4);
 
-            for (int p = pos + 6; p < anchor - 4; p += step)
+            if (length > 24) {
+                const int step = 6 + (length >> 4);
+
+                for (int p = pos + 6; p < anchor - 4; p += step)
+                    storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[p])), hashShift, tagShift, p);
+            }
+
+            const uint64 tailWord = uint64(LittleEndian::readLong64(&src[anchor - 4]));
+            storeHash<USE_TAG>(hashes, tailWord, hashShift, tagShift, anchor - 4);
+            storeHash<USE_TAG>(hashes, tailWord >> 8, hashShift, tagShift, anchor - 3);
+            storeHash<USE_TAG>(hashes, tailWord >> 16, hashShift, tagShift, anchor - 2);
+            storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[anchor - 1])), hashShift, tagShift, anchor - 1);
+        }
+        else if (length > 24) {
+            const int step = 6 + (length >> 4);
+
+            for (int p = pos + 2; p < anchor; p += step)
                 storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[p])), hashShift, tagShift, p);
         }
 
-        const uint64 tailWord = uint64(LittleEndian::readLong64(&src[anchor - 4]));
-        storeHash<USE_TAG>(hashes, tailWord, hashShift, tagShift, anchor - 4);
-        storeHash<USE_TAG>(hashes, tailWord >> 8, hashShift, tagShift, anchor - 3);
-        storeHash<USE_TAG>(hashes, tailWord >> 16, hashShift, tagShift, anchor - 2);
-        storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[anchor - 1])), hashShift, tagShift, anchor - 1);
         pos = anchor;
         misses = 0;
     }
@@ -1848,13 +1862,15 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
     byte* op = dst;
     byte* const oend = &dst[size];
     byte* const oLimit = &oend[-TAIL];
+    byte* const oSafe64 = (size >= 64) ? &oend[-64] : dst;
     int repeat = 0;
 
     while (ip < iend) {
         // 0011MMMM: repeat; 00LLLLLL (0x00..0x2F): literal run; FFDDMMMM: explicit match.
-        const int token = int(*ip++);
+        int token = int(*ip++);
 
         if (token >= 0x30) {
+        do_match:
             // Match token
             int distance = repeat;
             const int width = token >> 6;
@@ -1894,15 +1910,17 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             const byte* ref = &op[-distance];
             repeat = distance;
 
-            // For matches up to 16 bytes, a fixed 16-byte copy is safe
+            // For matches up to 20 bytes, a fixed 20-byte copy is safe
             // when the mandatory literal tail still fits.
-            if (length <= 16) {
+            if (length <= 20) {
                 if (distance >= 16) {
                     KANZI_MEM_CP16(op, ref);
+                    memcpy(&op[16], &ref[16], 4);
                 }
                 else {
                     KANZI_MEM_CP8(op, ref);
                     KANZI_MEM_CP8(&op[8], &ref[8]);
+                    memcpy(&op[16], &ref[16], 4);
                 }
 
                 op = &op[length];
@@ -1912,11 +1930,23 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             byte* const end = &op[length];
 
             if (distance >= 16) {
-                do {
-                    KANZI_MEM_CP16(op, ref);
-                    op = &op[16];
-                    ref = &ref[16];
-                } while (op < end);
+                if (end <= oSafe64) {
+                    do {
+                        KANZI_MEM_CP16(op, ref);
+                        KANZI_MEM_CP16(&op[16], &ref[16]);
+                        KANZI_MEM_CP16(&op[32], &ref[32]);
+                        KANZI_MEM_CP16(&op[48], &ref[48]);
+                        op = &op[64];
+                        ref = &ref[64];
+                    } while (op < end);
+                }
+                else {
+                    do {
+                        KANZI_MEM_CP16(op, ref);
+                        op = &op[16];
+                        ref = &ref[16];
+                    } while (op < end);
+                }
             }
             else {
                 do {
@@ -1938,9 +1968,17 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                 KANZI_MEM_CP16(op, ip);
                 op = &op[literals];
                 ip = &ip[literals];
-                continue;
+                // A literal run is normally followed immediately by a match token; skip loop re-dispatch.
+                token = int(*ip++);
+
+                if (KANZI_LIKELY(token >= 0x30))
+                    goto do_match;
+
+                literals = token + 1;
+                goto lit_cont;
             }
 
+        lit_cont:
             if (token == 0x2F) {
                 int extra;
                 int idx = 0;
@@ -1965,16 +2003,41 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             if (KANZI_UNLIKELY((oend - op - literals < TAIL) || (iend - ip - literals < TAIL)))
                 return false;
 
-            // Emit literals
-            int i = 0;
+            // Emit literals (64-byte unrolled loop when both buffers have safe headroom).
+            const int64 inRem = iend - ip;
 
-            do {
-                KANZI_MEM_CP16(&op[i], &ip[i]);
-                i += 16;
-            } while (i < literals);
+            if ((literals <= oSafe64 - op) && (inRem >= 64) && (literals <= inRem - 64)) {
+                int i = 0;
+
+                do {
+                    KANZI_MEM_CP16(&op[i], &ip[i]);
+                    KANZI_MEM_CP16(&op[i + 16], &ip[i + 16]);
+                    KANZI_MEM_CP16(&op[i + 32], &ip[i + 32]);
+                    KANZI_MEM_CP16(&op[i + 48], &ip[i + 48]);
+                    i += 64;
+                } while (i < literals);
+            }
+            else {
+                int i = 0;
+
+                do {
+                    KANZI_MEM_CP16(&op[i], &ip[i]);
+                    i += 16;
+                } while (i < literals);
+            }
 
             op = &op[literals];
             ip = &ip[literals];
+
+            if (ip < iend) {
+                token = int(*ip++);
+
+                if (KANZI_LIKELY(token >= 0x30))
+                    goto do_match;
+
+                literals = token + 1;
+                goto lit_cont;
+            }
         }
     }
 
