@@ -217,7 +217,7 @@ static KANZI_ALWAYS_INLINE uint32 matchTagMask32(const uint32* matches, uint32 h
 // return position index (_logPosChecks bits) + length (16 bits) or -1
 inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint32 hash32, const uint32* matches, const uint8* counter, uint32 hashMask) const
 {
-    const int s = int(*counter);
+    const int latestSlot = int(*counter);
     const kanzi::byte* curBuf = &buf[pos];
     int bestLen = _minMatch - 1;
     const int maxMatch = min(ROLZCodec1::MAX_MATCH, end - pos) - 8;
@@ -226,7 +226,7 @@ inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint
         return -1;
 
     if (KANZI_LIKELY((_posChecks == 32) || (_posChecks == 16))) {
-        uint32 w;
+        uint32 rotatedHits;
 
         if (KANZI_LIKELY(_posChecks == 32)) {
             const uint32 hitMask = matchTagMask32(matches, hashMask, hash32);
@@ -234,10 +234,10 @@ inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint
             if (hitMask == 0)
                 return -1;
 
-            // Rotate the 32-bit hitMask right by r = (s + 1) & 31 so slot s (newest, d = 0) lands at bit 31
-            // and oldest at bit 0; MSB-first scan visits hits newest-to-oldest (d = 31 ^ b).
-            const uint32 r = uint32(s + 1) & 31;
-            w = (hitMask >> r) | (hitMask << ((32 - r) & 31));
+            // Rotate the 32-bit hitMask right by r = (latestSlot + 1) & 31 so latestSlot (newest, d = 0)
+            // lands at bit 31 and oldest at bit 0; MSB-first scan visits hits newest-to-oldest (d = 31 ^ b).
+            const uint32 r = uint32(latestSlot + 1) & 31;
+            rotatedHits = (hitMask >> r) | (hitMask << ((32 - r) & 31));
         }
         else {
             const uint32 hitMask = matchTagMask16(matches, hashMask, hash32);
@@ -245,20 +245,22 @@ inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint
             if (hitMask == 0)
                 return -1;
 
-            // Rotate the 16-bit hitMask right by r = (s + 1) & 15 and place it in the upper 16 bits of w.
-            // Slot s (newest, distance d = 0) lands at bit 31, slot s - 1 (d = 1) at bit 30, ..., and the oldest
-            // slot at bit 16, so scanning MSB-first via Global::_log2(w) visits hits newest-to-oldest (d = 31 ^ b).
-            const uint32 r = uint32(s + 1) & 15;
-            w = (((hitMask >> r) | (hitMask << (16 - r))) & 0xFFFFu) << 16;
+            // Rotate the 16-bit hitMask right by r = (latestSlot + 1) & 15 and place it in the upper 16 bits.
+            // latestSlot (newest, distance d = 0) lands at bit 31, latestSlot - 1 (d = 1) at bit 30, ..., and the oldest
+            // slot at bit 16, so scanning MSB-first via Global::_log2(rotatedHits) visits hits newest-to-oldest (d = 31 ^ b).
+            const uint32 r = uint32(latestSlot + 1) & 15;
+            rotatedHits = (((hitMask >> r) | (hitMask << (16 - r))) & 0xFFFFu) << 16;
         }
 
         int bestD = -1;
 
-        while (w != 0) {
-            const int b = Global::_log2(w);
+        while (rotatedHits != 0) {
+            // Pop the highest set bit b (newest remaining hit): convert to age d = 31 - b,
+            // clear it from rotatedHits, and load the candidate position (stripping the hash tag).
+            const int b = Global::_log2(rotatedHits);
             const int d = 31 ^ b;
-            w ^= (1u << b);
-            const uint32 ref = matches[(s - d) & _maskChecks] & ~hashMask;
+            rotatedHits ^= (1u << b);
+            const uint32 ref = matches[(latestSlot - d) & _maskChecks] & ~hashMask;
 
             if (buf[ref + bestLen] != curBuf[bestLen])
                 continue;
@@ -285,11 +287,11 @@ inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint
         return (bestD < 0) ? -1 : (bestD << 16) | (bestLen - _minMatch);
     }
 
-    const int e = s - _posChecks;
+    const int e = latestSlot - _posChecks;
     int bestIdx = -1;
 
     // Check all recorded positions
-    for (int i = s; i > e; i--) {
+    for (int i = latestSlot; i > e; i--) {
         uint32 ref = matches[i & _maskChecks];
 
         // Hash check may save a memory access ...
@@ -320,7 +322,7 @@ inline int ROLZCodec1::findMatch(const kanzi::byte buf[], int pos, int end, uint
         }
     }
 
-    return (bestLen < _minMatch) ? -1 : ((s - bestIdx) << 16) | (bestLen - _minMatch);
+    return (bestLen < _minMatch) ? -1 : ((latestSlot - bestIdx) << 16) | (bestLen - _minMatch);
 }
 
 bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
