@@ -170,12 +170,10 @@ byte TPAQDecoder<T>::decodeByte()
 
     // No confident match, or a rejected one: decode the byte through the regular bit model.
     value = decodeFirstBit() << 7;
-    value |= decodeBit() << 6;
-    value |= decodeBit() << 5;
-    value |= decodeBit() << 4;
-    value |= decodeBit() << 3;
-    value |= decodeBit() << 2;
-    value |= decodeBit() << 1;
+
+    for (int k = 6; k > 0; k--)
+        value |= decodeBit() << k;
+
     value |= decodeLastBit();
 
     // Train match confidence on the decoded byte so later bypass decisions are calibrated.

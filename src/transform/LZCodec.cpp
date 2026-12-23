@@ -895,16 +895,18 @@ bool LZXCodec<T>::inverseStream(SliceArray<kanzi::byte>& input, SliceArray<kanzi
 
         // Copy match
         if (dist >= 16) {
-            if (mLen >= 64)
-                prefetchRead(&dst[dstIdx + 64]);
-
-            do {
-                // The stream decoder supplies trailing padding for this
-                // 16-byte copy, which may write up to 15 bytes past mEnd.
+            if (mLen <= 16) {
                 KANZI_MEM_CP16(&dst[dstIdx], &dst[ref]);
-                ref += 16;
-                dstIdx += 16;
-            } while (dstIdx < mEnd);
+            }
+            else {
+                do {
+                    // The stream decoder supplies trailing padding for this
+                    // 16-byte copy, which may write up to 15 bytes past mEnd.
+                    KANZI_MEM_CP16(&dst[dstIdx], &dst[ref]);
+                    ref += 16;
+                    dstIdx += 16;
+                } while (dstIdx < mEnd);
+            }
         }
         else if (dist != 1) {
             const kanzi::byte* s = &dst[ref];
