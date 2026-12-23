@@ -96,6 +96,7 @@ class Task {
 
 
 #ifdef CONCURRENCY_ENABLED
+   namespace kanzi {
    class ThreadPool FINAL {
    public:
        explicit ThreadPool(int threads = 8);
@@ -382,6 +383,7 @@ class Task {
        catch (...) {
        }
    }
+   } // namespace kanzi
 
 
 
