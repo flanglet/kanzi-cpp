@@ -15,7 +15,7 @@ ifeq ($(CONCURRENCY_DISABLED), 1)
 endif
 
 ifndef USE_INTRINSICS
-    USE_INTRINSICS = 0
+    USE_INTRINSICS = 1
 endif
 
 ifeq ($(USE_INTRINSICS), 1)

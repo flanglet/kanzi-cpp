@@ -11,7 +11,7 @@ string(REPLACE "." ";" KANZI_ABI_VERSION_PARTS "${KANZI_ABI_VERSION}")
 list(GET KANZI_ABI_VERSION_PARTS 0 KANZI_SOVERSION)
 
 option(KANZI_ENABLE_NATIVE_OPTIMIZATIONS "Enable CPU-specific optimizations such as -march=native" ON)
-option(KANZI_USE_INTRINSICS "Enable platform-specific intrinsic implementations" OFF)
+option(KANZI_USE_INTRINSICS "Enable platform-specific intrinsic implementations" ON)
 
 set(KANZI_INSTALL_RELATIVE_RPATH_DEFAULT ON)
 
