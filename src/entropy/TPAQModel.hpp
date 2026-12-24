@@ -108,6 +108,8 @@ namespace kanzi
        uint _c8; // last 8 to 4 whole bytes, last is in low 8 bits
        int _bpos; // number of bits in c0 (0-7)
        int _pos;
+       int _lineStart, _stride, _repeat;
+       uint _recordEnd;
        int _binCount;
 
    protected:
@@ -473,6 +475,10 @@ namespace kanzi
        _c4 = 0;
        _c8 = 0;
        _pos = 0;
+       _lineStart = 0;
+       _stride = 0;
+       _repeat = 0;
+       _recordEnd = 0;
        _bpos = 8;
        _binCount = 0;
        _matchLen = 0;
@@ -679,6 +685,18 @@ namespace kanzi
        _contextMatchLen = _matchLen;
        _buffer[_pos & _bufferMask] = byte(value);
        _pos++;
+
+       // Capture line info
+       if ((value == '\n') && (_bsVersion >= 8)) {
+           const int len = _pos - _lineStart;
+           _repeat = (len == _stride) ? _repeat + 1 : 0;
+           _stride = len;
+           _lineStart = _pos;
+
+           // Cache the exclusive end of the eligible record once per line.
+           _recordEnd = ((_repeat >= 2) && (len >= 8) && (len <= 1024)) ? uint(_pos) + len : 0;
+       }
+
        _c8 = (_c8 << 8) | ((_c4 >> 24) & 0xFF);
        _c4 = (_c4 << 8) | uint(value);
        _hash = (((_hash * HASH) << 4) + _c4) & _hashMask;
@@ -688,6 +706,7 @@ namespace kanzi
 
 
        findMatch();
+
        // _matchVal is only consumed when _matchLen > 0; avoid reading _buffer on misses.
        if (_matchLen > 0)
            _matchVal = int(_buffer[_matchPos & _bufferMask]) | 0x100;
@@ -787,6 +806,17 @@ namespace kanzi
               const uint y = h2 >> 2;
               const int h = x * HASH ^ y * HASH;
               _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
+           }
+
+           // In fixed-width records, the byte above often predicts the next byte.
+           // Require three equal-length lines before using a column-specific
+           // context and mixer to avoid accidental matches in ordinary text.
+           if (uint(_pos) < _recordEnd) {
+               const int col = _pos - _lineStart;
+               const uint above = uint(_buffer[(_pos - _stride) & _bufferMask]);
+               _ctx5 = createContext(5, uint(col) * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
+               const uint idx = ((uint(col) * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
+               _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
            }
        }
        else {
