@@ -353,7 +353,7 @@ namespace kanzi
    template <bool T>
    TPAQModel<T>::TPAQModel(Context* ctx)
        : _minBypassLength((ctx == nullptr) ? 6 : ctx->getInt("tpaqBypassMinLength", 6))
-       , _minBypassProbability((ctx == nullptr) ? 3900 : ctx->getInt("tpaqBypassMinProbability", 3900))
+       , _minBypassProbability((ctx == nullptr) ? 4000 : ctx->getInt("tpaqBypassMinProbability", 4000))
        , _expectedByte(0)
        , _pairIndex(0)
        , _confidenceIndex(0)
