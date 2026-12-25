@@ -658,21 +658,18 @@ namespace kanzi
               ? (int(_ctx0 + _c0) + (((_c4 & 0xFFu) == ((_c4 >> 8) & 0xFFu)) ? 65536 : 0) + ((_matchLen > 0) ? 131072 : 0))
               : int(_ctx0 + _c0);
 
+          const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
+
           if (_binCount < (_pos >> 3)) {
-              const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
               p = _sse1.get(bit, pSseInput, sse1Ctx);
           }
+          else if ((_bsVersion >= 8) || (_binCount >= (_pos >> 2))) {
+              const int pSse = _sse0.get(bit, pSseInput, _c0);
+              p = (3 * pSse + p) >> 2;
+              p = (3 * _sse1.get(bit, Global::stretch(p), sse1Ctx) + p) >> 2;
+          }
           else {
-              if (_binCount >= (_pos >> 2)) {
-                 const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
-                 const int pSse = _sse0.get(bit, pSseInput, _c0);
-                 p = (3 * pSse + p) >> 2;
-                 p = (3 * _sse1.get(bit, Global::stretch(p), sse1Ctx) + p) >> 2;
-              }
-              else {
-                 const int pSseInput = _useDeadband ? _mlogit : Global::stretch(p);
-                 p = (3 * _sse1.get(bit, pSseInput, sse1Ctx) + p) >> 2;
-              }
+              p = (3 * _sse1.get(bit, pSseInput, sse1Ctx) + p) >> 2;
           }
        }
 
@@ -807,17 +804,6 @@ namespace kanzi
               const int h = x * HASH ^ y * HASH;
               _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
            }
-
-           // In fixed-width records, the byte above often predicts the next byte.
-           // Require three equal-length lines before using a column-specific
-           // context and mixer to avoid accidental matches in ordinary text.
-           if (uint(_pos) < _recordEnd) {
-               const int col = _pos - _lineStart;
-               const uint above = uint(_buffer[(_pos - _stride) & _bufferMask]);
-               _ctx5 = createContext(5, uint(col) * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
-               const uint idx = ((uint(col) * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
-               _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
-           }
        }
        else {
            // Mostly binary
@@ -830,6 +816,19 @@ namespace kanzi
               const int h = x * HASH ^ y * HASH;
               _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
            }
+       }
+
+       // In fixed-width records, the byte above often predicts the next byte.
+       // Require three equal-length lines before using a column-specific
+       // context and mixer to avoid accidental matches in ordinary text.
+       if ((T || (_binCount < (_pos >> 2))) && (uint(_pos) < _recordEnd)) {
+           const int col = _pos - _lineStart;
+           const uint above = uint(_buffer[(_pos - _stride) & _bufferMask]);
+           if (T && (_bsVersion >= 8))
+               _ctx4 = createContext(HASH + _contextMatchLen, _c4 ^ (_c4 & 0x000FFFFF));
+           _ctx5 = createContext(5, uint(col) * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
+           const uint idx = ((uint(col) * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
+           _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
        }
 
        computePrediction<false>(_pendingSseBit);
