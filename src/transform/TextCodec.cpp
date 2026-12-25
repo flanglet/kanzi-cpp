@@ -649,9 +649,6 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         return false;
     }
 
-    if (_pCtx != nullptr)
-       _pCtx->putInt("dataType", Global::TEXT);
-
     reset(count);
     const int srcEnd = count;
     const int dstEnd = getMaxEncodedLength(count);
@@ -789,7 +786,13 @@ bool TextCodec1::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         res &= (srcIdx == srcEnd);
     }
 
+    // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
+    res &= (dstIdx < count - (count / 5));
+
     if (res == true) {
+        if (_pCtx != nullptr)
+            _pCtx->putInt("dataType", Global::TEXT);
+
         output._index += dstIdx;
         input._index += srcIdx;
     }
@@ -1306,9 +1309,6 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         return false;
     }
 
-    if (_pCtx != nullptr)
-       _pCtx->putInt("dataType", Global::TEXT);
-
     reset(count);
     const int srcEnd = count;
     const int dstEnd = getMaxEncodedLength(count);
@@ -1483,7 +1483,13 @@ bool TextCodec2::forward(SliceArray<byte>& input, SliceArray<byte>& output, int 
         res &= (srcIdx == srcEnd);
     }
 
+    // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
+    res &= (dstIdx < count - (count / 5));
+
     if (res == true) {
+        if (_pCtx != nullptr)
+            _pCtx->putInt("dataType", Global::TEXT);
+
         output._index += dstIdx;
         input._index += srcIdx;
     }
