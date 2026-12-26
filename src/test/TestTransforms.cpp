@@ -387,7 +387,8 @@ static int testTextCodecSelfDescribing()
         // hash collisions in the 8192/16384-slot map, dynamic dictionary indices
         // cross 8255..11000, then repeat them so TextCodec2 emits word indices
         // in the 0xE0..0xEF 2-byte range under bsVersion 8.
-        for (int pass = 0; pass < 2; pass++) {
+        // Repeat enough times for both versions to clear the 20% reduction threshold.
+        for (int pass = 0; pass < 3; pass++) {
             for (int w = 0; w < 18000; w++) {
                 char word[8];
                 int n = w;
@@ -463,7 +464,8 @@ static int testTextCodecSelfDescribing()
         // interspersed with common words and > 20,000 unique words in both cases.
         const char escChars[6] = { '\x0E', '\x0F', '\x1C', '\x1D', '\x1E', '\x1F' };
 
-        for (int pass = 0; pass < 2; pass++) {
+        // TextCodec1 needs more repetitions to offset its longer word indices.
+        for (int pass = 0; pass < 10; pass++) {
             for (int w = 0; w < 22000; w++) {
                 char word[8];
                 int n = w;

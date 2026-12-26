@@ -876,6 +876,42 @@ int testBitStreamBufferBoundary()
     return 0;
 }
 
+int testWriteBitsUpperBitMasking()
+{
+    cout << endl << "WriteBits Upper-Bit Masking Test" << endl << endl;
+
+    for (uint prefixBits = 1; prefixBits <= 16; prefixBits++) {
+        for (uint count = 1; count <= 63; count++) {
+            stringbuf buffer;
+            iostream ios(&buffer);
+            DefaultOutputBitStream obs(ios, 1024);
+            const uint64 mask = ~uint64(0) >> (64 - count);
+            const uint64 payload = 0x123456789ABCDEF0ULL & mask;
+            const uint64 dirtyValue = payload | ~mask;
+
+            // Prefix with zeros so any leaked high bit from dirtyValue flips a prefix bit to 1.
+            obs.writeBits(uint64(0), prefixBits);
+            obs.writeBits(dirtyValue, count);
+            obs.close();
+
+            ios.rdbuf()->pubseekpos(0);
+            DefaultInputBitStream ibs(ios, 1024);
+            const uint64 gotPrefix = ibs.readBits(prefixBits);
+            const uint64 gotPayload = ibs.readBits(count);
+            ibs.close();
+
+            if ((gotPrefix != 0) || (gotPayload != payload)) {
+                cout << "Upper-bit leak for prefixBits=" << prefixBits
+                     << ", count=" << count << endl;
+                return 1;
+            }
+        }
+    }
+
+    cout << "Success" << endl;
+    return 0;
+}
+
 
 #ifdef __GNUG__
 int main(int argc, const char* argv[])
@@ -912,6 +948,7 @@ int TestDefaultBitStream_main(int argc, const char* argv[])
        res |= testBitStreamCorrectnessMisaligned1();
        res |= testBitStreamCorrectnessMisaligned2();
        res |= testBitStreamBufferBoundary();
+       res |= testWriteBitsUpperBitMasking();
        res |= testHasMoreToRead();
        res |= testInputErrorState();
        res |= testOutputErrorState();
