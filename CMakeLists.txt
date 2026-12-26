@@ -82,6 +82,7 @@ set(LIB_COMMON_SOURCES
     ${SRC_DIR}/entropy/EntropyUtils.cpp
     ${SRC_DIR}/entropy/HuffmanCommon.cpp
     ${SRC_DIR}/entropy/TPAQModel.cpp
+    ${SRC_DIR}/entropy/Ppmd8.c
     ${SRC_DIR}/transform/AliasCodec.cpp
     ${SRC_DIR}/transform/BWT.cpp
     ${SRC_DIR}/transform/BWTS.cpp
@@ -89,6 +90,7 @@ set(LIB_COMMON_SOURCES
     ${SRC_DIR}/transform/SBRT.cpp
     ${SRC_DIR}/transform/BWTBlockCodec.cpp
     ${SRC_DIR}/transform/LZCodec.cpp
+    ${SRC_DIR}/transform/LXFCodec.cpp
     ${SRC_DIR}/transform/FSDCodec.cpp
     ${SRC_DIR}/transform/ROLZCodec.cpp
     ${SRC_DIR}/transform/RLT.cpp
@@ -110,6 +112,8 @@ set(LIB_COMP_SOURCES
     ${SRC_DIR}/entropy/TPAQEncoder.cpp
     ${SRC_DIR}/entropy/ExpGolombEncoder.cpp
     ${SRC_DIR}/entropy/FPAQEncoder.cpp
+    ${SRC_DIR}/entropy/PPMdEncoder.cpp
+    ${SRC_DIR}/entropy/Ppmd8Enc.c
     ${SRC_DIR}/entropy/HuffmanEncoder.cpp
     ${SRC_DIR}/entropy/RangeEncoder.cpp
 )
@@ -124,6 +128,8 @@ set(LIB_DECOMP_SOURCES
     ${SRC_DIR}/entropy/TPAQDecoder.cpp
     ${SRC_DIR}/entropy/ExpGolombDecoder.cpp
     ${SRC_DIR}/entropy/FPAQDecoder.cpp
+    ${SRC_DIR}/entropy/PPMdDecoder.cpp
+    ${SRC_DIR}/entropy/Ppmd8Dec.c
     ${SRC_DIR}/entropy/HuffmanDecoder.cpp
     ${SRC_DIR}/entropy/RangeDecoder.cpp
 )

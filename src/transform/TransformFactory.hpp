@@ -30,6 +30,7 @@ limitations under the License.
 #include "FRZRLT.hpp"
 #include "FSDCodec.hpp"
 #include "LZCodec.hpp"
+#include "LXFCodec.hpp"
 #include "NullTransform.hpp"
 #include "ROLZCodec.hpp"
 #include "RLT.hpp"
@@ -71,7 +72,7 @@ namespace kanzi {
             LZF_TYPE = 20, // Lempel Ziv Fast
             LZPX_TYPE = 21, // Lempel Ziv Predict Extra
             FRZRLT_TYPE = 22, // Fused Rank Zero Run Length
-            RESERVED6 = 23, // Reserved
+            LXF_TYPE = 23, // LXF codec
             RESERVED7 = 24, // Reserved
             RESERVED8 = 25, // Reserved
             RESERVED9 = 26, // Reserved
@@ -203,6 +204,9 @@ namespace kanzi {
         if (name == "LZP")
             return LZP_TYPE;
 
+        if (name == "LXF")
+            return LXF_TYPE;
+
         if (name == "EXE")
             return EXE_TYPE;
 
@@ -325,6 +329,9 @@ namespace kanzi {
             ctx.putInt("lz", LZP_TYPE);
             return new LZCodec(ctx);
 
+        case LXF_TYPE:
+            return new LXFCodec(ctx);
+
         case RANK_TYPE:
             return new SBRT(SBRT::MODE_RANK, ctx);
 
@@ -425,6 +432,9 @@ namespace kanzi {
 
         case LZP_TYPE:
             return "LZP";
+
+        case LXF_TYPE:
+            return "LXF";
 
         case ZRLT_TYPE:
             return "ZRLT";
