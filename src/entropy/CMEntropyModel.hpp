@@ -46,7 +46,7 @@ namespace kanzi
        int _runMask;
        int _bsVersion;
        uint16 _counter1[256][257];
-       int _counter2[1024][17];
+       int _counter2[1536][17];
 
    public:
        explicit CMEntropyModel(Context* ctx = nullptr);
@@ -65,7 +65,16 @@ namespace kanzi
            aOut = a;
            bOut = b;
            const int p = (13 * (a + b) + 6 * int(pc1[c2])) >> 5;
-           const int sseCtx = V8 ? (ctx | runMask | ((c1 == 0) ? 0x200 : 0)) : (ctx | runMask);
+           // Track whether the bits of the current byte seen so far still match the previous
+           // byte c1, and if so, whether c1's next bit is 0 or 1. This lets SSE predict byte
+           // repeats directly and stop predicting a repeat as soon as any bit differs from c1:
+           // - shifted: shifts (0x100 | c1) right to the current bit position so (shifted >> 1)
+           //   matches ctx when all prior bits equal c1, and (shifted & 1) is c1's current bit.
+           // - c1Match: selects the SSE bank (0 = already differed from c1, 0x200 = matches c1
+           //   so far and c1's bit is 0, 0x400 = matches c1 so far and c1's bit is 1).
+           const int shifted = (0x100 | c1) >> (7 - Global::_log2(uint32(ctx)));
+           const int c1Match = ((shifted >> 1) == ctx) ? (0x200 << (shifted & 1)) : 0;
+           const int sseCtx = V8 ? (ctx | runMask | c1Match) : (ctx | runMask);
            int* pc2 = &_counter2[sseCtx][p >> 12];
            pc2Out = pc2;
            return (p + p + 3 * (pc2[0] + pc2[1]) + 64) >> 7;
@@ -107,7 +116,7 @@ namespace kanzi
    {
        const int offset = (_bsVersion >= 8) ? 2048 : 0;
        const int last = (_bsVersion >= 7) ? 65535 : 65536;
-       const int sseCount = (_bsVersion >= 8) ? 1024 : 512;
+       const int sseCount = (_bsVersion >= 8) ? 1536 : 512;
 
        for (int i = 0; i < 256; i++) {
            for (int j = 0; j <= 256; j++)
