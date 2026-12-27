@@ -387,8 +387,8 @@ static int testTextCodecSelfDescribing()
         // hash collisions in the 8192/16384-slot map, dynamic dictionary indices
         // cross 8255..11000, then repeat them so TextCodec2 emits word indices
         // in the 0xE0..0xEF 2-byte range under bsVersion 8.
-        // Repeat enough times for both versions to clear the 20% reduction threshold.
-        for (int pass = 0; pass < 3; pass++) {
+        // Repeat enough times for both versions to clear the 6.25% reduction threshold.
+        for (int pass = 0; pass < 2; pass++) {
             for (int w = 0; w < 18000; w++) {
                 char word[8];
                 int n = w;
@@ -464,8 +464,8 @@ static int testTextCodecSelfDescribing()
         // interspersed with common words and > 20,000 unique words in both cases.
         const char escChars[6] = { '\x0E', '\x0F', '\x1C', '\x1D', '\x1E', '\x1F' };
 
-        // TextCodec1 needs more repetitions to offset its longer word indices.
-        for (int pass = 0; pass < 10; pass++) {
+        // TextCodec1 needs an extra repetition to offset its longer word indices and clear 6.25%.
+        for (int pass = 0; pass < 3; pass++) {
             for (int w = 0; w < 22000; w++) {
                 char word[8];
                 int n = w;
@@ -507,6 +507,29 @@ static int testTextCodecSelfDescribing()
 
             if (!codec.inverse(enc, rev, dst._index) || (rev._index != len) || (memcmp(&dec[0], &src[0], size_t(len)) != 0)) {
                 cout << "TextCodec1 v" << ver << " large-vocabulary round-trip failed" << endl;
+                return 1;
+            }
+        }
+
+        // A single pass of unique words has < 6.25% reduction and must be rejected cleanly.
+        const int onePassLen = len / 3;
+
+        for (int encType = 1; encType <= 2; encType++) {
+            Context ctx;
+            ctx.putInt("textcodec", encType);
+            ctx.putInt("bsVersion", 8);
+            ctx.putInt("blockSize", onePassLen);
+            TextCodec codec(ctx);
+            vector<kanzi::byte> out(codec.getMaxEncodedLength(onePassLen), kanzi::byte(0));
+            SliceArray<kanzi::byte> in(&src[0], onePassLen, 0), dst(&out[0], int(out.size()), 0);
+
+            if (codec.forward(in, dst, onePassLen) != false) {
+                cout << "TextCodec" << encType << " should reject block with < 6.25% reduction" << endl;
+                return 1;
+            }
+
+            if ((in._index != 0) || (dst._index != 0)) {
+                cout << "Rejected TextCodec" << encType << " forward moved slice indexes" << endl;
                 return 1;
             }
         }
