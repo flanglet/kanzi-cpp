@@ -24,11 +24,11 @@ namespace kanzi
 {
 
    // Implementation of an escaped RLE
-   // Run length encoding:
-   // RUN_LEN_ENCODE1 = 224 => RUN_LEN_ENCODE2 = 31*224 = 6944
-   // 4    <= runLen < 224+4      -> 1 byte
-   // 228  <= runLen < 6944+228   -> 2 bytes
-   // 7172 <= runLen < 65535+7172 -> 3 bytes
+   // Run length encoding (excluding the literal and escape bytes):
+   // RUN_LEN_ENCODE1 = 224, RUN_LEN_ENCODE2 = 31 * 256 = 7936
+   //    4 <= runLen <    227 -> 1 byte
+   //  227 <= runLen <   7939 -> 2 bytes
+   // 7939 <= runLen <= 73473 -> 3 bytes
 
    class RLT FINAL : public Transform<byte>
    {

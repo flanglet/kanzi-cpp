@@ -57,7 +57,7 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
     Global::DataType dt = Global::UNDEFINED;
-    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQX
+    bool isTPAQ = false;
 
     if (_pCtx != nullptr) {
         dt = (Global::DataType) _pCtx->getInt("dataType", Global::UNDEFINED);
@@ -65,11 +65,9 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
         if ((dt == Global::DNA) || (dt == Global::BASE64) || (dt == Global::UTF8))
             return false;
 
-        std::string entropyType = _pCtx->getString("entropy");
-        transform(entropyType.begin(), entropyType.end(), entropyType.begin(), safeToUpper);
-
-        if ((entropyType == "TPAQX"))
-            minRun = RUN_THRESHOLD + 1;
+        string entropy = _pCtx->getString("entropy");
+        transform(entropy.begin(), entropy.end(), entropy.begin(), safeToUpper);
+        isTPAQ = (entropy == "TPAQ") || (entropy == "TPAQX");
     }
 
     uint freqs[256] = { 0 };
@@ -83,6 +81,26 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
         if ((dt == Global::DNA) || (dt == Global::BASE64) || (dt == Global::UTF8))
             return false;
+    }
+
+    int minRun = 4;
+
+    if (isTPAQ == true) {
+        uint binBytes = 0;
+        uint maxFreq = 0;
+
+        for (int i = 0; i < 256; i++) {
+            if (freqs[i] > maxFreq)
+                maxFreq = freqs[i];
+
+            if (i >= 128)
+                binBytes += freqs[i];
+        }
+
+        // Keep 4-byte runs as literals for TPAQ on text/structured data (binBytes < 12.5%)
+        // and on heavily skewed blocks (maxFreq >= 50%); encode them on binaries.
+        if ((binBytes < uint(count >> 3)) || (maxFreq >= uint(count >> 1)))
+            minRun = 5;
     }
 
     int minIdx = 0;
@@ -108,6 +126,7 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     const int dstEnd = output._length - output._index;
     bool res = true;
     dst[dstIdx++] = escape;
+    dst[dstIdx++] = kanzi::byte(minRun);
 
     const uint64 MASK_01_6 = (uint64(0x00000101u) << 32) | uint64(0x01010101u);
     const uint64 MASK_80_6 = (uint64(0x00008080u) << 32) | uint64(0x80808080u);
@@ -368,6 +387,20 @@ bool RLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
     bool res = true;
     const kanzi::byte escape = src[srcIdx++];
 
+    // Older streams have no minimum field and allow runs of four.
+    const int bsVersion = (_pCtx == nullptr) ? 8 : _pCtx->getInt("bsVersion", 8);
+    int minRun = 4;
+
+    if (bsVersion >= 8) {
+        if (srcIdx >= srcEnd)
+            return false;
+
+        minRun = int(src[srcIdx++]);
+
+        if ((minRun != 4) && (minRun != 5))
+            return false;
+    }
+
     if (srcIdx >= srcEnd)
         return false;
 
@@ -454,9 +487,9 @@ bool RLT::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
             run += RUN_LEN_ENCODE1;
         }
 
-        run += (RUN_THRESHOLD - 1);
+        run += (RUN_THRESHOLD - 1); // First literal already decoded
 
-        if ((dstIdx + run > dstEnd) || (run > MAX_RUN)) {
+        if ((run < minRun - 1) || (run > dstEnd - dstIdx)) {
             res = false;
             break;
         }
