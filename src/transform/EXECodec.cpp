@@ -162,6 +162,13 @@ bool EXECodec::forwardX86(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte
         dstIdx += codeStart;
     }
 
+    // Estimate distinct offsets and targets with the same 16-bit hash.
+    // Relocated copies of code can share offsets but have different targets.
+    const uint32 hash = 0x9E3779B1U;
+    const int words = (1 << 16) / 32;
+    uint32 relative[words] = { 0 };
+    uint32 absolute[words] = { 0 };
+
     while ((srcIdx < codeEnd) && (dstIdx < dstEnd)) {
         if ((codeEnd - srcIdx >= 8) && (dstEnd - dstIdx >= 8) &&
             !exeHasSpecial(uint64(LittleEndian::readLong64(&src[srcIdx])))) {
@@ -223,6 +230,10 @@ bool EXECodec::forwardX86(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte
 
         // Absolute target address = srcIdx + 5 + offset. Let us ignore the +5
         const int addr = srcIdx + ((sgn == 0) ? offset : -(-offset & X86_ADDR_MASK));
+        const uint32 h1 = (uint32(offset) * hash) >> 16;
+        const uint32 h2 = (uint32(addr) * hash) >> 16;
+        relative[h1 >> 5] |= 1U << (h1 & 31);
+        absolute[h2 >> 5] |= 1U << (h2 & 31);
         dst[dstIdx++] = src[srcIdx++];
         BigEndian::writeInt32(&dst[dstIdx], addr ^ MASK_ADDRESS);
         srcIdx += 4;
@@ -243,6 +254,19 @@ bool EXECodec::forwardX86(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte
 
     // Cap expansion due to false positives
     if (dstIdx > count + (count / 50))
+        return false;
+
+    // Reject conversions that make addresses less repetitive. Ignore small
+    // occupancy differences, especially when both bitmaps are nearly full.
+    int relativeCount = 0;
+    int absoluteCount = 0;
+
+    for (int i = 0; i < words; i++) {
+        relativeCount += popcount(relative[i]);
+        absoluteCount += popcount(absolute[i]);
+    }
+
+    if (absoluteCount > relativeCount + 256)
         return false;
 
     input._index += count;
