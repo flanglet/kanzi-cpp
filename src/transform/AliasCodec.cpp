@@ -228,7 +228,7 @@ bool AliasCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
             return false;
 
         // Preserve the column streams produced by REC for the following LZ stage.
-        if ((dt == Global::EXE) || (dt == Global::BIN) || (dt == Global::REC))
+        if ((dt == Global::EXE) || (dt == Global::BIN) || (dt == Global::RECORD))
             return false;
 
         if ((_onlyDNA == true) && (dt != Global::UNDEFINED) && (dt != Global::DNA))
