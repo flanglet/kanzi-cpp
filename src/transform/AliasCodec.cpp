@@ -227,7 +227,8 @@ bool AliasCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         if ((dt == Global::MULTIMEDIA) || (dt == Global::UTF8))
             return false;
 
-        if ((dt == Global::EXE) || (dt == Global::BIN))
+        // Preserve the column streams produced by REC for the following LZ stage.
+        if ((dt == Global::EXE) || (dt == Global::BIN) || (dt == Global::REC))
             return false;
 
         if ((_onlyDNA == true) && (dt != Global::UNDEFINED) && (dt != Global::DNA))
@@ -237,9 +238,25 @@ bool AliasCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
     kanzi::byte* dst = &output._array[output._index];
     const kanzi::byte* src = &input._array[input._index];
 
-    // Find missing 1-byte symbols
+    // Accumulate the histogram in 64 KiB chunks. PACK needs at least 16 unused
+    // symbols, so once 241 distinct bytes appear, no suffix can make PACK viable.
+    const int chunkSize = 1 << 16;
     uint freqs0[256] = { 0 };
-    Global::computeHistogram(&src[0], count, freqs0, true);
+    int pos = 0;
+
+    while (count - pos > chunkSize) {
+        Global::computeHistogram(&src[pos], chunkSize, freqs0, true);
+        pos += chunkSize;
+        int distinct = 0;
+
+        for (int i = 0; i < 256; i++)
+            distinct += (freqs0[i] != 0);
+
+        if (distinct > 240)
+            return false;
+    }
+
+    Global::computeHistogram(&src[pos], count - pos, freqs0, true);
     int n0 = 0;
     int absent[256];
     int present[256];
