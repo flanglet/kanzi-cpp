@@ -116,12 +116,11 @@ static vector<kanzi::byte> createELF64Block(int arch)
 
 static void fillX86Code(vector<kanzi::byte>& data, int codeStart, int codeLen)
 {
+    const int target = codeStart + codeLen;
+
     for (int i = codeStart; i + 5 <= codeStart + codeLen; i += 5) {
         data[i] = kanzi::byte(0xE8);
-        data[i + 1] = kanzi::byte(0);
-        data[i + 2] = kanzi::byte(0);
-        data[i + 3] = kanzi::byte(0);
-        data[i + 4] = kanzi::byte(0);
+        writeInt32LE(&data[i + 1], target - i);
     }
 }
 
@@ -133,13 +132,12 @@ static void fillARM64Code(vector<kanzi::byte>& data, int codeStart, int codeLen)
 
 static void fillX86ExpandedCode(vector<kanzi::byte>& data, int codeStart, int codeLen)
 {
+    const int target = codeStart + codeLen;
+
     for (int i = codeStart; i + 8 <= codeStart + codeLen; i += 8) {
         const bool escaped = (((i - codeStart) >> 3) < 24);
         data[i] = kanzi::byte(0xE8);
-        data[i + 1] = kanzi::byte(0);
-        data[i + 2] = kanzi::byte(0);
-        data[i + 3] = kanzi::byte(0);
-        data[i + 4] = kanzi::byte(0);
+        writeInt32LE(&data[i + 1], target - i);
         data[i + 5] = escaped ? kanzi::byte(0x9B) : kanzi::byte(0x90);
         data[i + 6] = kanzi::byte(0x90);
         data[i + 7] = kanzi::byte(0x90);
@@ -568,6 +566,125 @@ static bool malformedTransformRejected(Transform<kanzi::byte>& codec, SliceArray
     }
 
     return !accepted;
+}
+
+static int testRLTHeader()
+{
+    // Code 1 always means four bytes and is invalid for a minimum of five.
+    for (int version = 7; version <= 9; version++) {
+        Context ctx;
+        ctx.putInt("bsVersion", version);
+        RLT codec(ctx);
+
+        for (int n = 3; n <= 6; n++) {
+            kanzi::byte encoded[] = { kanzi::byte(0), kanzi::byte(n), kanzi::byte(65),
+                                      kanzi::byte(0), kanzi::byte(1) };
+            kanzi::byte decoded[8];
+            const int start = (version < 8) ? 1 : 0;
+            encoded[start] = kanzi::byte(0);
+            SliceArray<kanzi::byte> input(encoded, 5, start);
+            SliceArray<kanzi::byte> output(decoded, 8, 0);
+            const bool valid = (version < 8) || (n == 4);
+
+            if ((codec.inverse(input, output, 5 - start) != valid) ||
+                (valid && ((output._index != 4) || (memcmp(decoded, "AAAA", 4) != 0)))) {
+                cout << "Invalid RLT header handling for version " << version << endl;
+                return 1;
+            }
+        }
+    }
+
+    // Exercise four-byte runs in both the main loop and the tail.
+    const char* names[] = { "", "NONE", "HUFFMAN", "tpaq", "TPAQX" };
+
+    for (int i = 0; i < 5; i++) {
+        Context config;
+        config.putString("entropy", names[i]);
+        RLT encoder(config);
+        RLT standalone;
+        RLT& codec = (i == 0) ? standalone : encoder;
+        kanzi::byte data[32], buf[64], result[32];
+        memset(data, 0xFE, sizeof(data));
+        memset(data + 4, 0xFD, 24);
+        SliceArray<kanzi::byte> in(data, 32, 0);
+        SliceArray<kanzi::byte> out(buf, 64, 0);
+        const int minimum = (i < 3) ? 4 : 5;
+
+        if (!codec.forward(in, out, 32) || (buf[1] != kanzi::byte(minimum)) ||
+            (out._index != ((minimum == 4) ? 11 : 13))) {
+            cout << "Unexpected RLT run selection for " << names[i] << endl;
+            return 1;
+        }
+
+        SliceArray<kanzi::byte> encoded(buf, out._index, 0);
+        SliceArray<kanzi::byte> decoded(result, 32, 0);
+
+        if (!standalone.inverse(encoded, decoded, out._index) ||
+            (decoded._index != 32) || (memcmp(data, result, 32) != 0))
+            return 1;
+    }
+
+    // Non-skewed binary blocks (binBytes >= 12.5%, maxFreq < 50%) should select minRun = 4 even for TPAQ.
+    {
+        Context binCfg;
+        binCfg.putString("entropy", "TPAQ");
+        RLT binEncoder(binCfg);
+        RLT standalone;
+        kanzi::byte binData[32], binBuf[64], binOut[32];
+
+        for (int k = 0; k < 8; k++)
+            memset(binData + 4 * k, 0x80 + k, 4);
+
+        SliceArray<kanzi::byte> in(binData, 32, 0);
+        SliceArray<kanzi::byte> out(binBuf, 64, 0);
+
+        if (!binEncoder.forward(in, out, 32) || (binBuf[1] != kanzi::byte(4)) || (out._index != 26)) {
+            cout << "Unexpected RLT binary minRun selection for TPAQ" << endl;
+            return 1;
+        }
+
+        SliceArray<kanzi::byte> encoded(binBuf, out._index, 0);
+        SliceArray<kanzi::byte> decoded(binOut, 32, 0);
+
+        if (!standalone.inverse(encoded, decoded, out._index) ||
+            (decoded._index != 32) || (memcmp(binData, binOut, 32) != 0))
+            return 1;
+    }
+
+    // Even a legacy context must emit the current format.
+    Context ctx;
+    ctx.putInt("bsVersion", 7);
+    ctx.putString("entropy", "TPAQX");
+    RLT codec(ctx);
+    kanzi::byte src[32], dst[64];
+    memset(src, 0xFE, sizeof(src));
+    SliceArray<kanzi::byte> input(src, 32, 0);
+    SliceArray<kanzi::byte> output(dst, 64, 0);
+
+    if (!codec.forward(input, output, 32) || (output._index != 5) ||
+        (dst[1] != kanzi::byte(5)) || (dst[4] != kanzi::byte(29))) {
+        cout << "Unexpected RLT minimum or run code" << endl;
+        return 1;
+    }
+
+    RLT current;
+    // Code 2 is the smallest valid run for a minimum of five.
+    dst[4] = kanzi::byte(2);
+    SliceArray<kanzi::byte> encoded(dst, 5, 0);
+    SliceArray<kanzi::byte> restored(src, 32, 0);
+
+    if (!current.inverse(encoded, restored, 5) || (restored._index != 5))
+        return 1;
+
+    for (int size = 1; size <= 2; size++) {
+        SliceArray<kanzi::byte> truncated(dst, size, 0);
+        SliceArray<kanzi::byte> decoded(src, 32, 0);
+
+        if (current.inverse(truncated, decoded, size))
+            return 1;
+    }
+
+    return 0;
 }
 
 static int testZRLTMalformed()
@@ -1934,8 +2051,8 @@ static int testRLTCornerCases()
 
         const int encLen = out2._index - 32;
         // Leading 8-byte run at index 0 should encode as 1 run (3 bytes), saving 5 bytes:
-        // 1 escape header + 3 run bytes + 56 literals = 60 bytes.
-        if (encLen != 60) {
+        // 2 header bytes + 3 run bytes + 56 literals = 61 bytes.
+        if (encLen != 61) {
             cout << "RLT forward did not encode leading run at index 0 as a single run (len=" << encLen << ")" << endl;
             return 1;
         }
@@ -2528,6 +2645,11 @@ int TestTransforms_main(int argc, const char* argv[])
             return res;
 
         res = testEXECodec();
+
+        if (res != 0)
+            return res;
+
+        res = testRLTHeader();
 
         if (res != 0)
             return res;
