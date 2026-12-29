@@ -28,7 +28,11 @@ using namespace kanzi;
 using namespace std;
 
 const int UTFCodec::MIN_BLOCK_SIZE = 1024;
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+const uint64 UTFCodec::HIGH_BIT_MASK = 0x8080808080808080ULL;
+#else
 const uint64 UTFCodec::HIGH_BIT_MASK = (uint64(0x80808080u) << 32) | uint64(0x80808080u);
+#endif
 
 // Valid second-byte ranges per UTF-8 Table 3.7, indexed by (b0 & 0x1F) for b0 in [0xE0..0xF4].
 const uint8 UTFCodec::MIN_B1[32] = {
@@ -49,8 +53,13 @@ const uint8 UTFCodec::SPAN_B1[32] = {
 // the threshold rules out passing UTFCodec validation without touching histograms.
 uint64 UTFCodec::countHighBitBytes(const kanzi::byte src[], int start, int srcEnd)
 {
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    static const uint64 LANE_MASK_16 = 0x00FF00FF00FF00FFULL;
+    static const uint64 LANE_MASK_32 = 0x0000FFFF0000FFFFULL;
+#else
     static const uint64 LANE_MASK_16 = (uint64(0x00FF00FFu) << 32) | uint64(0x00FF00FFu);
     static const uint64 LANE_MASK_32 = (uint64(0x0000FFFFu) << 32) | uint64(0x0000FFFFu);
+#endif
     uint64 total = 0;
     int j = start;
 
