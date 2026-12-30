@@ -108,8 +108,17 @@ namespace kanzi
        uint _c8; // last 8 to 4 whole bytes, last is in low 8 bits
        int _bpos; // number of bits in c0 (0-7)
        int _pos;
+       struct FieldState {
+           int pos;     // start position in _buffer on the previous line
+           uint16 len;  // byte length on the previous line
+           uint8 score; // vertical alignment confidence (0..255)
+       };
+
        int _lineStart, _stride, _repeat;
        uint _recordEnd;
+       int _fieldIdx, _fieldStart, _fieldOff, _fieldHits;
+       FieldState _fields[32];
+       int _period, _column;
        int _binCount;
 
    protected:
@@ -170,6 +179,10 @@ namespace kanzi
        int getMatchContextPred();
 
        void findMatch();
+       int detectPeriod(int end) const;
+       void advanceField(bool endOfLine);
+       bool checkPeriod(int end, int period) const;
+       void setBinaryContext6();
 
        bool reset();
        void advanceByte(int value);
@@ -477,8 +490,11 @@ namespace kanzi
        _pos = 0;
        _lineStart = 0;
        _stride = 0;
+       _period = _column = 0;
        _repeat = 0;
        _recordEnd = 0;
+       _fieldIdx = _fieldStart = _fieldOff = _fieldHits = 0;
+       memset(_fields, 0, sizeof(_fields));
        _bpos = 8;
        _binCount = 0;
        _matchLen = 0;
@@ -676,6 +692,98 @@ namespace kanzi
        _pr = p + ((p < 2048) ? 1 : 0);
    }
 
+   // Compare the candidate stride with its neighbor to reject runs and padding.
+   template <bool T>
+   bool TPAQModel<T>::checkPeriod(int end, int period) const
+   {
+       int hits = 0;
+       int adjacent = 0;
+
+       for (int i = end - 1024; i < end; i++) {
+           const byte b = _buffer[i & _bufferMask];
+           hits += (b == _buffer[(i - period) & _bufferMask]);
+           adjacent += (b == _buffer[(i - period - 1) & _bufferMask]);
+       }
+
+       return (hits > 128) && (hits > 4 * adjacent);
+   }
+
+   // Detect a repeating binary record stride (2..128 bytes) by scanning the
+   // last 1 KiB ending at `end`, then confirming on earlier windows.
+   template <bool T>
+   int TPAQModel<T>::detectPeriod(int end) const
+   {
+       // Require >= 25% high-bit bytes in this 1 KiB window.
+       int binWin = 0;
+
+       for (int i = end - 1024; i < end; i++)
+           binWin += (uint8(_buffer[i & _bufferMask]) >= 0x80);
+
+       if (binWin < 256)
+           return 0;
+
+       int best = 0;
+       int period = 0;
+       int total = 0;
+
+       for (int k = 1; k <= 128; k++) {
+           int hits = 0;
+
+           for (int i = end - 1024; i < end; i++)
+               hits += (_buffer[i & _bufferMask] == _buffer[(i - k) & _bufferMask]);
+
+           total += hits;
+
+           // Prefer the shorter period when a multiple scores within 5%.
+           if (hits > best + best / 20) {
+               best = hits;
+               period = k;
+           }
+       }
+
+       // Require > 12.5% matches and a strong peak above mean (4x at 16 KiB, 8x at 128 KiB).
+       const int mult = (end <= 32768) ? 32 : 16;
+
+       if ((period < 2) || (best <= 128) || (best * mult <= total))
+           return 0;
+
+       if (end <= 32768)
+           return (checkPeriod(end - 8192, period) && checkPeriod(end, period)) ? period : 0;
+
+       return (checkPeriod(end - 32768, period) && checkPeriod(end - 16384, period) && checkPeriod(end, period)) ? period : 0;
+   }
+
+   // For structured files/records, score the finished field against the same
+   // field on the previous line, save its span for the next line, and reset counters.
+   template <bool T>
+   void TPAQModel<T>::advanceField(bool endOfLine)
+   {
+       if (_fieldIdx < 32) {
+           FieldState& f = _fields[_fieldIdx];
+           const bool aligned = (_fieldOff > 0) && (f.len > 0) && (_fieldHits * 2 >= _fieldOff);
+           f.score = aligned ? uint8((std::min)(255, int(f.score) + 16))
+                             : uint8((f.score > 24) ? f.score - 24 : 0);
+           f.pos = _fieldStart;
+           f.len = uint16((std::min)(_fieldOff, 65535));
+       }
+
+       if (endOfLine) {
+           for (int i = _fieldIdx + 1; i < 32; i++) {
+               _fields[i].len = 0;
+               _fields[i].score = uint8((_fields[i].score > 24) ? _fields[i].score - 24 : 0);
+           }
+
+           _fieldIdx = 0;
+       }
+       else {
+           _fieldIdx++;
+       }
+
+       _fieldStart = _pos;
+       _fieldOff = 0;
+       _fieldHits = 0;
+   }
+
    template <bool T>
    KANZI_ALWAYS_INLINE void TPAQModel<T>::advanceByte(int value)
    {
@@ -683,15 +791,56 @@ namespace kanzi
        _buffer[_pos & _bufferMask] = byte(value);
        _pos++;
 
-       // Capture line info
-       if ((value == '\n') && (_bsVersion >= 8)) {
-           const int len = _pos - _lineStart;
-           _repeat = (len == _stride) ? _repeat + 1 : 0;
-           _stride = len;
-           _lineStart = _pos;
+       // Track active binary period (recheck every 64 KiB) or probe at 16 KiB and 128 KiB.
+       if (_period != 0) {
+           if (++_column == _period)
+               _column = 0;
 
-           // Cache the exclusive end of the eligible record once per line.
-           _recordEnd = ((_repeat >= 2) && (len >= 8) && (len <= 1024)) ? uint(_pos) + len : 0;
+           if (((_pos & 0xFFFF) == 0) && !checkPeriod(_pos, _period))
+               _period = _column = 0;
+       }
+       else if (((_pos == 16384) || (_pos == 131072)) && (_bsVersion >= 8) && (_bufferMask >= uint(_pos - 1))) {
+           _period = detectPeriod(_pos);
+       }
+
+       // Track fixed-width lines and variable-length delimited fields in structured text records.
+       if (_bsVersion >= 8) {
+           if (value == '\n') {
+               const int len = _pos - _lineStart;
+               _repeat = (len == _stride) ? _repeat + 1 : 0;
+               _stride = len;
+               _lineStart = _pos;
+               _recordEnd = ((_repeat >= 2) && (len >= 8) && (len <= 1024)) ? uint(_pos) + len : 0;
+
+               if ((_period == 0) && (_binCount < (_pos >> 2)))
+                   advanceField(true);
+           }
+           else if ((_period == 0) && (_binCount < (_pos >> 2))) {
+               // Common structured record separators: space, tab, comma, semicolon, pipe.
+               static const uint64 SEP_MASK = (uint64(1) << '\t') | (uint64(1) << ' ') |
+                                              (uint64(1) << ',') | (uint64(1) << ';');
+               const bool isSep = ((uint(value) < 64u) && (((SEP_MASK >> value) & 1u) != 0)) || (value == '|');
+
+               if (isSep) {
+                   if ((value != ' ') || ((_c4 & 0xFF) != ' '))
+                       advanceField(false);
+                   else
+                       _fieldStart = _pos;
+               }
+               else if (value != '\r') {
+                   // Count bytes matching the previous line at the same (field, offset).
+                   if (_fieldIdx < 32) {
+                       const FieldState& f = _fields[_fieldIdx];
+
+                       if ((_fieldOff < int(f.len)) && (uint(_pos - f.pos) <= _bufferMask)) {
+                           const uint8 ab = uint8(_buffer[(f.pos + _fieldOff) & _bufferMask]);
+                           _fieldHits += (value == int(ab)) || ((uint(value - '0') < 10u) && (uint(ab - '0') < 10u));
+                       }
+                   }
+
+                   _fieldOff++;
+               }
+           }
        }
 
        _c8 = (_c8 << 8) | ((_c4 >> 24) & 0xFF);
@@ -775,17 +924,44 @@ namespace kanzi
    }
 
    template <bool T>
+   KANZI_ALWAYS_INLINE void TPAQModel<T>::setBinaryContext6()
+   {
+       const uint x = _c4 & 0xFFFF0000;
+       const uint y = _c8 >> 16;
+       const int h = x * HASH ^ y * HASH;
+       _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
+   }
+
+   template <bool T>
    KANZI_ALWAYS_INLINE void TPAQModel<T>::prepareBytePrediction()
    {
        _pendingPrediction = false;
+       _ctx2 = createContext(2, _c4 & 0x00FFFFFF);
+       _ctx3 = createContext(3, _c4);
+
+       // For periodic binary data, mix by column and use the preceding record.
+       if (_period != 0) {
+           const uint col = uint(_column);
+           const uint above = uint(_buffer[(_pos - _period) & _bufferMask]);
+           _mixer = &_mixers[(col << 1) & _mixersMask];
+           _ctx0 = col << 8;
+           _ctx1 = ((col << 8) | (_c4 & 0xFF)) << 8;
+           _ctx4 = createContext(4, (col << 8) | above);
+           _ctx5 = createContext(5, (col << 16) | (_c4 & 0xFFFF));
+
+           if (T == true)
+               setBinaryContext6();
+
+           computePrediction<false>(_pendingSseBit);
+           return;
+       }
+
        // Select Neural Net
        _mixer = &_mixers[(_c4 & _mixersMask) + (_contextMatchLen != 0 ? 1 : 0)];
 
        // Add contexts to NN
        _ctx0 = (_c4 & 0xFF) << 8;
        _ctx1 = (_c4 & 0xFFFF) << 8;
-       _ctx2 = createContext(2, _c4 & 0x00FFFFFF);
-       _ctx3 = createContext(3, _c4);
 
        if (_binCount < (_pos >> 2)) {
            // Mostly text or mixed
@@ -810,12 +986,8 @@ namespace kanzi
            _ctx4 = createContext(HASH + _contextMatchLen, _c4 ^ (_c4 & 0x000FFFFF));
            _ctx5 = _ctx0 | (_c8 << 16);
 
-           if (T == true) {
-              const uint x = _c4 & 0xFFFF0000;
-              const uint y = _c8 >> 16;
-              const int h = x * HASH ^ y * HASH;
-              _ctx6 = (h >> 1) ^ (h >> 9) ^ (x >> 2) ^ (y >> 3) ^ HASH;
-           }
+           if (T == true)
+               setBinaryContext6();
        }
 
        // In fixed-width records, the byte above often predicts the next byte.
@@ -829,6 +1001,23 @@ namespace kanzi
            _ctx5 = createContext(5, uint(col) * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
            const uint idx = ((uint(col) * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
            _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
+       }
+       // In variable-length structured files/records (logs, CSVs), align
+       // high-confidence fields with the previous line's same field.
+       else if ((_bsVersion >= 8) && (_binCount < (_pos >> 2)) && (_fieldIdx < 32)) {
+           const FieldState& f = _fields[_fieldIdx];
+
+           // Activate once vertical alignment confidence reaches 64 (~4 aligned lines),
+           // up through the previous field's trailing separator, while still in the ring buffer.
+           if ((f.score >= 64) && (_fieldOff <= int(f.len)) && (uint(_pos - f.pos) <= _bufferMask)) {
+               // Fetch the byte at the same (field, offset) on the previous line and pack
+               // (fieldIdx, clamped offset) into a 10-bit position ID to index ctx5 and the mixer.
+               const uint above = uint(_buffer[(f.pos + _fieldOff) & _bufferMask]);
+               const uint fid = (uint(_fieldIdx) << 5) | uint(_fieldOff < 31 ? _fieldOff : 31);
+               _ctx5 = createContext(5, fid * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
+               const uint idx = ((fid * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
+               _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
+           }
        }
 
        computePrediction<false>(_pendingSseBit);
