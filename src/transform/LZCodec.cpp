@@ -1283,14 +1283,22 @@ bool LZPCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     int srcIdx = headerSize + 4;
     int dstIdx = 4;
 
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+    const uint64 ones = 0x0101010101010101ULL;
+#else
+    const uint64 ones = (uint64(0x01010101U) << 32) | uint64(0x01010101U);
+#endif
+    const uint64 highBits = ones << 7;
+    const uint64 matchMask = ones * MATCH_FLAG;
+
     while (srcIdx < srcEnd) {
         // Fast path: process 8 ordinary literals at a time when no byte is MATCH_FLAG.
         // Keep the left-shift context recurrence and hash stores in source order.
         while ((srcIdx + 8 <= srcEnd) && (dstIdx + 8 <= dstEnd)) {
             const uint64 w = uint64(LittleEndian::readLong64(&src[srcIdx]));
-            const uint64 x = w ^ uint64(0xFCFCFCFCFCFCFCFCULL);
+            const uint64 x = w ^ matchMask;
 
-            if (((x - uint64(0x0101010101010101ULL)) & ~x & uint64(0x8080808080808080ULL)) != 0)
+            if (((x - ones) & ~x & highBits) != 0)
                 break;
 
             memcpy(&dst[dstIdx], &src[srcIdx], 8);
@@ -2054,8 +2062,73 @@ const int LZPXCodec::MIN_CHUNK_SIZE = 33;
 const int LZPXCodec::MIN_MATCH = 2;
 const int LZPXCodec::MIN_ABSENT_CODES = 16;
 
-// The block header stores minMatch-2 in its low 6 bits; its high bit selects
-// stride 8. Each chunk starts with a 256-bit literal bitmap (least significant bit first).
+// Keep the two newest bytes and the high nibbles of the two older bytes.
+// This lets predictions resume sooner after changes in numeric fields.
+static const uint32 LZPX_NUMERIC_MASK = 0xFFFFF0F0u;
+
+// Sample adjacent lines to decide whether to mask the hash context.
+// Prefer masking when digits account for most changes and exact repeats are rare.
+static bool maskNumericLog(const kanzi::byte* data, int size)
+{
+    // Center one window in each sixteenth of the block (64 KiB total at most).
+    const int width = min(4096, size / 16);
+
+    if (width < 256)
+        return false;
+
+    int changes = 0, numeric = 0;
+    int pairs = 0, duplicates = 0, digits = 0, printable = 0;
+
+    for (int i = 0; i < 16; i++) {
+        const int start = int(((2 * i + 1) * int64(size) / 16 - width) / 2);
+        int prev = -1, line = -1;
+
+        for (int j = start; j < start + width; j++) {
+            const uint c = uint(data[j]);
+            digits += (c - '0' < 10u);
+            printable += (c - 32 < 95u) || (c == '\t') || (c == '\n') || (c == '\r');
+
+            if (c != '\n')
+                continue;
+
+            // Compare only complete, adjacent nonempty lines within this window.
+            if ((prev >= 0) && (line > prev + 1) && (j > line)) {
+                pairs++;
+
+                if (line - prev - 1 == j - line) {
+                    const int before = changes;
+
+                    for (int k = 0; k < j - line; k++) {
+                        const uint a = uint(data[prev + k]);
+                        const uint b = uint(data[line + k]);
+
+                        if (a == b)
+                            continue;
+
+                        changes++;
+                        numeric += (a - '0' < 10u) && (b - '0' < 10u);
+                    }
+
+                    duplicates += (changes == before);
+                }
+            }
+
+            prev = line;
+            line = j + 1;
+        }
+    }
+
+    // Favor the full context for repeated records. Mask only digit-rich text
+    // where fewer than 10% of pairs repeat and at least 80% of changes are digit substitutions.
+    const int total = width * 16;
+    return (printable * 100 >= total * 95) && (digits * 5 >= total) &&
+           (pairs >= 32) && (duplicates * 10 < pairs) &&
+           (changes >= 128) && (numeric * 5 >= changes * 4);
+}
+
+// Header bits 0-3 store minMatch-2 (lengths 2-17). Bits 4-5 are reserved.
+// Bit 6 selects the numeric mask and bit 7 selects stride 8.
+// Each chunk starts with a 256-bit literal bitmap (least significant bit first).
 // Absent bytes are split into:
 // - codes[0]: end-of-chunk marker
 // - codes[1..nbCodes-3]: 1-byte short matches [minMatch .. maxShort]
@@ -2086,7 +2159,9 @@ bool LZPXCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
     int srcIdx = 0;
     int dstIdx = 0;
 
-    dst[dstIdx++] = kanzi::byte(((MIN_MATCH - 2) & 0x3F) | ((_hashStride == 8) ? 0x80 : 0));
+    const bool masked = maskNumericLog(src, count);
+    const uint32 mask = masked ? LZPX_NUMERIC_MASK : 0xFFFFFFFFu;
+    dst[dstIdx++] = kanzi::byte((masked ? 0x40 : 0) | ((MIN_MATCH - 2) & 0x0F) | ((_hashStride == 8) ? 0x80 : 0));
 
     uint64* const hashes = _hashes64;
     const int stride = _hashStride;
@@ -2155,7 +2230,7 @@ bool LZPXCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
         // Main loop
         while (srcIdx < end) {
             int length = 0;
-            const uint32 h = hash(uint32(LittleEndian::readInt32(&src[srcIdx - 4])), HASH_SHIFT);
+            const uint32 h = hash(uint32(LittleEndian::readInt32(&src[srcIdx - 4])) & mask, HASH_SHIFT);
             const uint64 entry = hashes[h];
             const int ref = int(entry >> 16);
             const uint16 tag = (srcIdx + 2 <= count) ? uint16(LittleEndian::readInt16(&src[srcIdx])) : 0;
@@ -2165,7 +2240,7 @@ bool LZPXCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
                 length = findMatch(src, srcIdx, ref, limit);
 
                 if ((stride == 8) && (length >= MIN_MATCH) && (srcIdx + length + 1 < end)) {
-                    const uint32 h2 = hash(uint32(LittleEndian::readInt32(&src[srcIdx - 3])), HASH_SHIFT);
+                    const uint32 h2 = hash(uint32(LittleEndian::readInt32(&src[srcIdx - 3])) & mask, HASH_SHIFT);
                     const uint64 entry2 = hashes[h2];
                     const int ref2 = int(entry2 >> 16);
 
@@ -2230,7 +2305,7 @@ bool LZPXCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
                 // Sample hash positions at a fixed stride within this match.
                 for (int hashPos = srcIdx + stride; hashPos < next; hashPos += stride) {
                     const uint16 t = (hashPos + 2 <= count) ? uint16(LittleEndian::readInt16(&src[hashPos])) : 0;
-                    hashes[hash(uint32(LittleEndian::readInt32(&src[hashPos - 4])), HASH_SHIFT)] = (uint64(hashPos) << 16) | t;
+                    hashes[hash(uint32(LittleEndian::readInt32(&src[hashPos - 4])) & mask, HASH_SHIFT)] = (uint64(hashPos) << 16) | t;
                 }
 
                 srcIdx = next;
@@ -2276,11 +2351,12 @@ bool LZPXCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
     int srcIdx = 0;
     int dstIdx = 0;
 
-    // The transform header carries the hash stride and minimum match length.
+    // Older streams have bit 6 clear and use the full four-byte context.
     const uint header = uint(src[srcIdx++]);
+    const uint32 mask = (header & 0x40) ? LZPX_NUMERIC_MASK : 0xFFFFFFFFu;
     const int stride = ((header & 0x80) != 0) ? 8 : 1;
     _hashStride = stride;
-    const int minMatch = int(header & 0x3F) + 2;
+    const int minMatch = int(header & 0x0F) + 2;
     int32* const hashes = _hashes;
 
     // The first four output bytes seed the hash context. Validate them
@@ -2361,7 +2437,7 @@ bool LZPXCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
                     return false;
 
                 if (dstIdx >= 4)
-                    hashes[hash(ctx, HASH_SHIFT)] = dstIdx;
+                    hashes[hash(ctx & mask, HASH_SHIFT)] = dstIdx;
 
                 dst[dstIdx++] = val;
                 ctx = (ctx >> 8) | (uint32(val) << 24);
@@ -2402,7 +2478,7 @@ bool LZPXCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
                 }
             }
 
-            const uint32 h = hash(ctx, HASH_SHIFT);
+            const uint32 h = hash(ctx & mask, HASH_SHIFT);
             const int ref = hashes[h];
 
             if ((ref == 0) || (ref >= dstIdx))
@@ -2437,7 +2513,7 @@ bool LZPXCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
             // read from the source ref rather than dst to avoid store-to-load stalls.
             if (stride > 1) {
                 for (int p = dstIdx + stride; p < next; p += stride)
-                    hashes[hash(uint32(LittleEndian::readInt32(&dst[p - 4])), HASH_SHIFT)] = p;
+                    hashes[hash(uint32(LittleEndian::readInt32(&dst[p - 4])) & mask, HASH_SHIFT)] = p;
 
                 if (dist >= length) {
                     if (length >= 4)
@@ -2458,13 +2534,13 @@ bool LZPXCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>&
                 // feed ctx before overwriting dstIdx + n for n >= 1.
                 if (dist >= length) {
                     for (int n = 0; n < length; n++) {
-                        hashes[hash(ctx, HASH_SHIFT)] = dstIdx + n;
+                        hashes[hash(ctx & mask, HASH_SHIFT)] = dstIdx + n;
                         ctx = (ctx >> 8) | (uint32(dst[ref + n]) << 24);
                     }
                 }
                 else {
                     for (int p = dstIdx + 1; p < next; p++)
-                        hashes[hash(uint32(LittleEndian::readInt32(&dst[p - 4])), HASH_SHIFT)] = p;
+                        hashes[hash(uint32(LittleEndian::readInt32(&dst[p - 4])) & mask, HASH_SHIFT)] = p;
 
                     ctx = uint32(LittleEndian::readInt32(&dst[next - 4]));
                 }
