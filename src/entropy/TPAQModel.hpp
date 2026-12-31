@@ -116,7 +116,8 @@ namespace kanzi
 
        int _lineStart, _stride, _repeat;
        uint _recordEnd;
-       int _fieldIdx, _fieldStart, _fieldOff, _fieldHits;
+       uint _fieldIdx;
+       int _fieldStart, _fieldOff, _fieldHits;
        FieldState _fields[32];
        int _period, _column;
        int _binCount;
@@ -181,6 +182,7 @@ namespace kanzi
        void findMatch();
        int detectPeriod(int end) const;
        void advanceField(bool endOfLine);
+       int deltaSum(int end, int k) const;
        bool checkPeriod(int end, int period) const;
        void setBinaryContext6();
 
@@ -692,10 +694,34 @@ namespace kanzi
        _pr = p + ((p < 2048) ? 1 : 0);
    }
 
+   // Sum how much each byte differs from the byte `k` positions earlier (wrapping around 256)
+   // over the 1 KiB window ending at `end`.
+   template <bool T>
+   int TPAQModel<T>::deltaSum(int end, int k) const
+   {
+       int sum = 0;
+
+       for (int i = end - 1024; i < end; i++) {
+           const int d = (int(uint8(_buffer[i & _bufferMask])) - int(uint8(_buffer[(i - k) & _bufferMask]))) & 0xFF;
+           sum += (d <= 128) ? d : (256 - d);
+       }
+
+       return sum;
+   }
+
    // Compare the candidate stride with its neighbor to reject runs and padding.
    template <bool T>
    bool TPAQModel<T>::checkPeriod(int end, int period) const
    {
+       // For 3- and 4-byte audio/image samples, check that over this 1 KiB window
+       // the average byte change at `period` is < 48/byte, < 60% of both neighbors,
+       // and at least 1.5/byte (3 * 512 = 1536) smaller than both neighbors.
+       if ((period == 3) || (period == 4)) {
+           const int dk = deltaSum(end, period);
+           const int adj = (std::min)(deltaSum(end, period - 1), deltaSum(end, period + 1));
+           return (dk < 48 * 1024) && (dk * 5 < adj * 3) && (adj - dk > 3 * 512);
+       }
+
        int hits = 0;
        int adjacent = 0;
 
@@ -713,12 +739,42 @@ namespace kanzi
    template <bool T>
    int TPAQModel<T>::detectPeriod(int end) const
    {
-       // Require >= 25% high-bit bytes in this 1 KiB window.
        int binWin = 0;
+       int nonText = 0;
 
-       for (int i = end - 1024; i < end; i++)
-           binWin += (uint8(_buffer[i & _bufferMask]) >= 0x80);
+       for (int i = end - 1024; i < end; i++) {
+           const uint8 b = uint8(_buffer[i & _bufferMask]);
+           binWin += (b >= 0x80);
+           nonText += ((b >= 0x80) || ((b < 32) && (b != '\t') && (b != '\n') && (b != '\r')));
+       }
 
+       // First check for 3-byte (RGB) or 4-byte (16-bit stereo audio / RGBA) sample spacing.
+       if (nonText >= 256) {
+           int bestK = 0;
+           int bestDk = 1 << 30;
+           const int prevEnd = (end <= 32768) ? (end - 8192) : (end - 32768);
+
+           for (int k = 3; k <= 4; k++) {
+               if (checkPeriod(end, k) && checkPeriod(prevEnd, k)) {
+                   const int dk = deltaSum(end, k);
+
+                   // Skip 4-byte spacing if 2-byte spacing is already closer
+                   // (avoids mistaking 2-byte data for 4-byte data).
+                   if ((k == 4) && (dk * 5 >= deltaSum(end, 2) * 3))
+                       continue;
+
+                   if (dk < bestDk) {
+                       bestDk = dk;
+                       bestK = k;
+                   }
+               }
+           }
+
+           if (bestK != 0)
+               return bestK;
+       }
+
+       // Require >= 25% high-bit bytes for general binary record detection.
        if (binWin < 256)
            return 0;
 
@@ -768,7 +824,7 @@ namespace kanzi
        }
 
        if (endOfLine) {
-           for (int i = _fieldIdx + 1; i < 32; i++) {
+           for (uint i = _fieldIdx + 1; i < 32; i++) {
                _fields[i].len = 0;
                _fields[i].score = uint8((_fields[i].score > 24) ? _fields[i].score - 24 : 0);
            }
@@ -942,12 +998,24 @@ namespace kanzi
        // For periodic binary data, mix by column and use the preceding record.
        if (_period != 0) {
            const uint col = uint(_column);
-           const uint above = uint(_buffer[(_pos - _period) & _bufferMask]);
-           _mixer = &_mixers[(col << 1) & _mixersMask];
-           _ctx0 = col << 8;
+           const uint above = uint(uint8(_buffer[(_pos - _period) & _bufferMask]));
            _ctx1 = ((col << 8) | (_c4 & 0xFF)) << 8;
            _ctx4 = createContext(4, (col << 8) | above);
            _ctx5 = createContext(5, (col << 16) | (_c4 & 0xFFFF));
+
+           // For 3- and 4-byte audio/image samples, predict the next byte by continuing
+           // the trend of the last two samples in the same channel, and pick a mixer
+           // by channel, brightness/level band, and match state.
+           if ((_period == 3) || (_period == 4)) {
+               const uint prev2 = uint(uint8(_buffer[(_pos - (_period << 1)) & _bufferMask]));
+               const uint pred = (2u * above - prev2) & 0xFFu;
+               _ctx0 = pred << 8;
+               _mixer = &_mixers[((((col << 3) | (above >> 5)) << 1) & _mixersMask) + (_contextMatchLen != 0 ? 1 : 0)];
+           }
+           else {
+               _ctx0 = col << 8;
+               _mixer = &_mixers[(col << 1) & _mixersMask];
+           }
 
            if (T == true)
                setBinaryContext6();
@@ -1013,7 +1081,7 @@ namespace kanzi
                // Fetch the byte at the same (field, offset) on the previous line and pack
                // (fieldIdx, clamped offset) into a 10-bit position ID to index ctx5 and the mixer.
                const uint above = uint(_buffer[(f.pos + _fieldOff) & _bufferMask]);
-               const uint fid = (uint(_fieldIdx) << 5) | uint(_fieldOff < 31 ? _fieldOff : 31);
+               const uint fid = (_fieldIdx << 5) | uint(_fieldOff < 31 ? _fieldOff : 31);
                _ctx5 = createContext(5, fid * 0x9E3779B1u ^ (above << 16) ^ (_c4 & 0xFFFF));
                const uint idx = ((fid * 257u + (_c4 & 0xFF)) << 1) & _mixersMask;
                _mixer = &_mixers[idx + (_contextMatchLen != 0 ? 1 : 0)];
