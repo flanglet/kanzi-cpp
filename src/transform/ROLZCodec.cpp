@@ -40,6 +40,73 @@ const int ROLZCodec::MAX_BLOCK_SIZE = 1024 * 1024 * 1024;
 const int ROLZCodec::MIN_BLOCK_SIZE = 64;
 
 
+// Pick the ANS order for literals from estimated costs (entropy + frequency tables).
+// Order 1 wins on most data but loses when contexts carry little information, because
+// it pays for up to 256 frequency tables.
+static int selectLiteralOrder(const kanzi::byte block[], int length)
+{
+    // Too few literals: order 1 tables would cost more than they save
+    if (length < (1 << 17))
+        return 0;
+
+    // Sample every other chunk, sparser beyond 4 MiB of literals (~2 MiB sampled
+    // per estimate), so the cost per block is bounded.
+    const int stride = max(2, (length >> 21) + 1);
+    // Approximate cost of one non-zero frequency in encoded ANS tables (bits),
+    // calibrated against ANSRangeEncoder output.
+    const uint64 TABLE_ENTRY_BITS0 = 7;
+    const uint64 TABLE_ENTRY_BITS1 = 10;
+    // Order 0 uses 16 KiB ANS chunks: estimate per chunk to capture local adaptivity.
+    const int CHUNK0 = 1 << 14;
+    uint64 bits0 = 0;
+    uint64 sampled = 0;
+
+    for (int i = 0; i < length; i += stride * CHUNK0) {
+        const int len = min(CHUNK0, length - i);
+        uint histo0[256] = { 0 };
+        Global::computeHistogram(&block[i], len, histo0, true);
+        uint64 nz = 0;
+
+        for (int j = 0; j < 256; j++)
+            nz += (histo0[j] != 0) ? 1 : 0;
+
+        // computeOrderXEntropy1024 returns 1/128 bit units per byte
+        bits0 += (uint64(Global::computeOrder0Entropy1024(len, histo0)) * uint64(len) >> 7) + nz * TABLE_ENTRY_BITS0;
+        sampled += uint64(len);
+    }
+
+    bits0 = bits0 * uint64(length) / sampled;
+
+    // Order 1 uses (16 KiB << 8) ANS chunks. Undersampling lowers the order 1 estimate
+    // (fewer contexts seen), which only biases the choice towards order 1, the
+    // historical default.
+    const int SEG1 = 1 << 16;
+    const uint64 chunks1 = uint64(length + (1 << 22) - 1) >> 22;
+    uint* histo1 = new uint[65536];
+    memset(histo1, 0, sizeof(uint) * 65536);
+    int sampled1 = 0;
+
+    for (int i = 0; i < length; i += stride * SEG1) {
+        const int len = min(SEG1, length - i);
+        Global::computeHistogram(&block[i], len, histo1, false);
+        sampled1 += len;
+    }
+
+    uint64 nz1 = 0;
+
+    for (int i = 0; i < 65536; i++)
+        nz1 += (histo1[i] != 0) ? 1 : 0;
+
+    const uint64 bits1 = (uint64(Global::computeOrder1Entropy1024(sampled1, histo1)) * uint64(length) >> 7) +
+                         chunks1 * nz1 * TABLE_ENTRY_BITS1;
+    delete[] histo1;
+
+    // The static estimates are only accurate to a couple of percent: keep order 1
+    // (the historical default) unless order 0 is clearly cheaper.
+    return (bits0 * 40 < bits1 * 39) ? 0 : 1;
+}
+
+
 ROLZCodec::ROLZCodec(uint logPosChecks)
 {
     _delegate = new ROLZCodec1(logPosChecks);
@@ -495,7 +562,7 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         // Choose from the first chunk's literals and keep the header order
         // consistent across all chunks.
         if (startChunk == 0) {
-            litOrder = (litBuf._index < (1 << 17)) ? 0 : 1;
+            litOrder = selectLiteralOrder(litBuf._array, litBuf._index);
             dst[4] = kanzi::byte(flags | litOrder);
         }
 
