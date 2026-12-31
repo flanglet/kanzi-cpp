@@ -31,6 +31,7 @@ limitations under the License.
 #include "FSDCodec.hpp"
 #include "LZCodec.hpp"
 #include "NullTransform.hpp"
+#include "RecordCodec.hpp"
 #include "ROLZCodec.hpp"
 #include "RLT.hpp"
 #include "SBRT.hpp"
@@ -46,7 +47,7 @@ namespace kanzi {
     template <class T>
     class TransformFactory {
     public:
-        // Up to 64 transforms can be declared (6 bit index)
+        // Up to 64 transforms can be declared (6-bit index, values 0..63, max 63; up to 8 per sequence)
         enum TransformType {
             NONE_TYPE = 0, // Copy
             BWT_TYPE = 1, // Burrows Wheeler
@@ -71,16 +72,12 @@ namespace kanzi {
             LZF_TYPE = 20, // Lempel Ziv Fast
             LZPX_TYPE = 21, // Lempel Ziv Predict Extra
             FRZRLT_TYPE = 22, // Fused Rank Zero Run Length
-            RESERVED6 = 23, // Reserved
+            REC_TYPE = 23, // Record Transform
             RESERVED7 = 24, // Reserved
             RESERVED8 = 25, // Reserved
             RESERVED9 = 26, // Reserved
             RESERVED10 = 27, // Reserved
-#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
-            RESERVED11 = 28, // Reserved
-#else
             RESERVED11 = 28 // Reserved
-#endif
         };
 
 
@@ -178,6 +175,9 @@ namespace kanzi {
 
         if (name == "FRZRLT")
             return FRZRLT_TYPE;
+
+        if (name == "REC")
+            return REC_TYPE;
 
         if (name == "RLT")
             return RLT_TYPE;
@@ -340,6 +340,9 @@ namespace kanzi {
         case FRZRLT_TYPE:
             return new FRZRLT(ctx);
 
+        case REC_TYPE:
+            return new RecordCodec(ctx);
+
         case RLT_TYPE:
             return new RLT(ctx);
 
@@ -431,6 +434,9 @@ namespace kanzi {
 
         case FRZRLT_TYPE:
             return "FRZRLT";
+
+        case REC_TYPE:
+            return "REC";
 
         case RLT_TYPE:
             return "RLT";
