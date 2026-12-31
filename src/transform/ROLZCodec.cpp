@@ -439,7 +439,7 @@ bool ROLZCodec1::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         if (dt == Global::EXE) {
             delta = 3;
             flags |= 8;
-        } else if (dt == Global::DNA) {
+        } else if ((dt == Global::DNA) || (dt == Global::PLANAR)) {
             delta = 8;
             _minMatch = MIN_MATCH7;
             flags |= 4;
@@ -1282,7 +1282,7 @@ bool ROLZCodec2::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>
         if (dt == Global::EXE) {
             delta = 3;
             flags |= 8;
-        } else if (dt == Global::DNA) {
+        } else if ((dt == Global::DNA) || (dt == Global::PLANAR)) {
             delta = 8;
             _minMatch = MIN_MATCH7;
             flags |= 4;

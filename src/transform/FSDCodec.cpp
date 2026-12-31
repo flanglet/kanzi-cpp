@@ -28,6 +28,8 @@ using namespace std;
 
 
 const int FSDCodec::MIN_LENGTH = 1024;
+const int FSDCodec::SHUFFLE_MIN_LENGTH = 65536;
+const kanzi::byte FSDCodec::SHUFFLE_CODING = kanzi::byte(6); // bucketed (2) | raw lanes, no residual (4)
 const kanzi::byte FSDCodec::ESCAPE_TOKEN = kanzi::byte(255);
 const kanzi::byte FSDCodec::DELTA_CODING = kanzi::byte(0);
 const kanzi::byte FSDCodec::XOR_CODING = kanzi::byte(1);
@@ -359,13 +361,17 @@ void FSDCodec::inverseBucketedDelta(const kanzi::byte src[], kanzi::byte dst[], 
 }
 
 // Read 4 bytes at a time in little-endian order so lag 1..3 shifts stay endian-independent.
-void FSDCodec::sampleHistograms(const kanzi::byte src[], int count10, int count5, uint histo[7][256])
+// Order-0 counts are split by (absolute position & 7) so lane entropies come for free.
+void FSDCodec::sampleHistograms(const kanzi::byte src[], int count10, int count5, uint histo[7][256], uint lanes[8][256])
 {
     memset(&histo[0][0], 0, sizeof(uint) * 7 * 256);
+    memset(&lanes[0][0], 0, sizeof(uint) * 8 * 256);
 
     for (int s = 0; s < 3; s++) {
-        const kanzi::byte* in = &src[s * (2 * count5)];
+        const int base = s * (2 * count5);
+        const kanzi::byte* in = &src[base];
         int i = count10;
+        int phase = (base + i) & 7;
         uint32 p16 = uint32(LittleEndian::readInt32(&in[i - 16]));
         uint32 p12 = uint32(LittleEndian::readInt32(&in[i - 12]));
         uint32 p8  = uint32(LittleEndian::readInt32(&in[i - 8]));
@@ -380,8 +386,11 @@ void FSDCodec::sampleHistograms(const kanzi::byte src[], int count10, int count5
             const uint32 x8  = cur ^ p8;
             const uint32 x16 = cur ^ p16;
 
-            histo[0][uint8(cur)]++;        histo[0][uint8(cur >> 8)]++;
-            histo[0][uint8(cur >> 16)]++;  histo[0][uint8(cur >> 24)]++;
+            lanes[(phase + 0) & 7][uint8(cur)]++;
+            lanes[(phase + 1) & 7][uint8(cur >> 8)]++;
+            lanes[(phase + 2) & 7][uint8(cur >> 16)]++;
+            lanes[(phase + 3) & 7][uint8(cur >> 24)]++;
+            phase ^= 4;
             histo[1][uint8(x1)]++;         histo[1][uint8(x1 >> 8)]++;
             histo[1][uint8(x1 >> 16)]++;   histo[1][uint8(x1 >> 24)]++;
             histo[2][uint8(x2)]++;         histo[2][uint8(x2 >> 8)]++;
@@ -403,7 +412,7 @@ void FSDCodec::sampleHistograms(const kanzi::byte src[], int count10, int count5
 
         for (; i < count5; i++) {
             const kanzi::byte b = in[i];
-            histo[0][int(b)]++;
+            lanes[(base + i) & 7][int(b)]++;
             histo[1][int(b ^ in[i - 1])]++;
             histo[2][int(b ^ in[i - 2])]++;
             histo[3][int(b ^ in[i - 3])]++;
@@ -412,8 +421,79 @@ void FSDCodec::sampleHistograms(const kanzi::byte src[], int count10, int count5
             histo[6][int(b ^ in[i - 16])]++;
         }
     }
+
+    for (int b = 0; b < 256; b++)
+        histo[0][b] = lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b] +
+                      lanes[4][b] + lanes[5][b] + lanes[6][b] + lanes[7][b];
 }
 
+// Return the best byte-lane shuffle stride (2, 4, or 8), or 0 if shuffling is not worthwhile.
+int FSDCodec::findShuffleDistance(const uint lanes[8][256], int total, int ent0)
+{
+    int best = ent0;
+    int dist = 0;
+
+    for (int d = 2; d <= 8; d <<= 1) {
+        int64 ent = 0;
+
+        for (int lane = 0; lane < d; lane++) {
+            uint merged[256] = { 0 };
+            int n = 0;
+
+            for (int k = lane; k < 8; k += d) {
+                for (int b = 0; b < 256; b++) {
+                    merged[b] += lanes[k][b];
+                    n += int(lanes[k][b]);
+                }
+            }
+
+            ent += int64(Global::computeOrder0Entropy1024(n, merged)) * n;
+        }
+
+        const int ed = int(ent / total);
+
+        // Require a clear margin for finer splits to avoid overfitting smaller lane samples.
+        if ((dist == 0) || (ed * 32 < best * 31)) {
+            best = ed;
+            dist = d;
+        }
+    }
+
+    if ((ent0 - best) * 16 < ent0)
+        return 0;
+
+    return dist;
+}
+
+// Fallback shuffle-only mode for uncorrelated lane-structured data when delta coding does not win.
+// Lag-1 byte equality (eq1) guards against LZ-friendly data whose matches shuffling would break.
+bool FSDCodec::tryForwardShuffle(const kanzi::byte src[], kanzi::byte dst[], int srcEnd, uint eq1,
+                                 const uint lanes[8][256], int total, int ent0,
+                                 SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output)
+{
+    if ((srcEnd < SHUFFLE_MIN_LENGTH) || (eq1 * 64 >= uint(total)))
+        return false;
+
+    const int shuffleDist = findShuffleDistance(lanes, total, ent0);
+
+    if (shuffleDist == 0)
+        return false;
+
+    dst[0] = SHUFFLE_CODING;
+    dst[1] = kanzi::byte(shuffleDist);
+    memcpy(&dst[2], &src[0], size_t(shuffleDist));
+    int dstIdx = shuffleDist + 2;
+    forwardBucketed<false>(src, dst, srcEnd, shuffleDist, dstIdx);
+
+    if (_pCtx != nullptr)
+        _pCtx->putInt("dataType", Global::PLANAR);
+
+    input._index += srcEnd;
+    output._index += dstIdx;
+    return true;
+}
+
+template <bool Delta>
 void FSDCodec::forwardBucketed(const kanzi::byte src[], kanzi::byte dst[], int srcEnd, int dist, int& dstIdx)
 {
     const int bucketLength = 1 << 15;
@@ -436,12 +516,11 @@ void FSDCodec::forwardBucketed(const kanzi::byte src[], kanzi::byte dst[], int s
         int pos = firstStart;
         int outIdx = 0;
 
-        // Read src sequentially in 64-bit chunks so delta+zigzag vectorizes cleanly before scattering.
+        // Read src sequentially in 64-bit chunks so delta+zigzag (or raw transpose) vectorizes cleanly.
         if (dist == 2) {
             for (; pos + 8 <= tileEnd; pos += 8, outIdx += 4) {
                 const uint64 a = uint64(LittleEndian::readLong64(&src[pos]));
-                const uint64 b = uint64(LittleEndian::readLong64(&src[pos - 2]));
-                const uint64 z = zigzagSwar64(a, b);
+                const uint64 z = Delta ? zigzagSwar64(a, uint64(LittleEndian::readLong64(&src[pos - 2]))) : a;
                 const uint32 e0 = uint32(uint8(z)) | (uint32(uint8(z >> 16)) << 8) |
                                   (uint32(uint8(z >> 32)) << 16) | (uint32(uint8(z >> 48)) << 24);
                 const uint32 e1 = uint32(uint8(z >> 8)) | (uint32(uint8(z >> 24)) << 8) |
@@ -453,11 +532,9 @@ void FSDCodec::forwardBucketed(const kanzi::byte src[], kanzi::byte dst[], int s
         else if (dist == 4) {
             for (; pos + 16 <= tileEnd; pos += 16, outIdx += 4) {
                 const uint64 a0 = uint64(LittleEndian::readLong64(&src[pos + 0]));
-                const uint64 b0 = uint64(LittleEndian::readLong64(&src[pos - 4]));
                 const uint64 a1 = uint64(LittleEndian::readLong64(&src[pos + 8]));
-                const uint64 b1 = uint64(LittleEndian::readLong64(&src[pos + 4]));
-                const uint64 z0 = zigzagSwar64(a0, b0);
-                const uint64 z1 = zigzagSwar64(a1, b1);
+                const uint64 z0 = Delta ? zigzagSwar64(a0, uint64(LittleEndian::readLong64(&src[pos - 4]))) : a0;
+                const uint64 z1 = Delta ? zigzagSwar64(a1, uint64(LittleEndian::readLong64(&src[pos + 4]))) : a1;
                 const uint32 e0 = uint32(uint8(z0))       | (uint32(uint8(z0 >> 32)) << 8) |
                                   (uint32(uint8(z1)) << 16)       | (uint32(uint8(z1 >> 32)) << 24);
                 const uint32 e1 = uint32(uint8(z0 >> 8))  | (uint32(uint8(z0 >> 40)) << 8) |
@@ -475,8 +552,7 @@ void FSDCodec::forwardBucketed(const kanzi::byte src[], kanzi::byte dst[], int s
         else { // dist == 8
             for (; pos + 8 <= tileEnd; pos += 8, outIdx++) {
                 const uint64 a = uint64(LittleEndian::readLong64(&src[pos]));
-                const uint64 b = uint64(LittleEndian::readLong64(&src[pos - 8]));
-                const uint64 z = zigzagSwar64(a, b);
+                const uint64 z = Delta ? zigzagSwar64(a, uint64(LittleEndian::readLong64(&src[pos - 8]))) : a;
                 outs[0][outIdx] = kanzi::byte(uint8(z));
                 outs[1][outIdx] = kanzi::byte(uint8(z >> 8));
                 outs[2][outIdx] = kanzi::byte(uint8(z >> 16));
@@ -494,7 +570,7 @@ void FSDCodec::forwardBucketed(const kanzi::byte src[], kanzi::byte dst[], int s
 
         for (; pos < tileEnd; pos++) {
             const int lane = (pos - firstStart) & mask;
-            outs[lane][idxs[lane]++] = kanzi::byte(zigzagByte(src[pos], src[pos - dist]));
+            outs[lane][idxs[lane]++] = Delta ? kanzi::byte(zigzagByte(src[pos], src[pos - dist])) : src[pos];
         }
     }
 }
@@ -545,7 +621,8 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     const int count10 = count / 10;
     const int count5 = 2 * count10; // count5=count/5 does not guarantee count5=2*count10 !
     uint histo[7][256];
-    sampleHistograms(src, count10, count5, histo);
+    uint lanes[8][256];
+    sampleHistograms(src, count10, count5, histo, lanes);
 
     // Find if entropy is lower post transform
     int minIdx = 0;
@@ -558,8 +635,13 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
             minIdx = i;
     }
 
-    // If not better, quick exit
+    const uint eq1 = histo[1][0];
+
+    // If not better, try shuffle-only fallback before exiting
     if (ent[minIdx] >= ent[0]) {
+        if (tryForwardShuffle(src, dst, srcEnd, eq1, lanes, 3 * count10, ent[0], input, output) == true)
+            return true;
+
         if ((_pCtx != nullptr) && (dt == Global::UNDEFINED))
             _pCtx->putInt("dataType", Global::detectSimpleType(3 * count10, histo[0]));
 
@@ -582,7 +664,7 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
 
     // Emit modified bytes. The bucketed layout keeps each phase together.
     if (bucketed == true) {
-        forwardBucketed(src, dst, srcEnd, dist, dstIdx);
+        forwardBucketed<true>(src, dst, srcEnd, dist, dstIdx);
         srcIdx = srcEnd;
     }
     else {
@@ -695,6 +777,9 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     const int entropy = Global::computeOrder0Entropy1024(sampleCount, histo[1]);
 
     if (entropy * 100 >= ent[0] * 99) {
+        if (tryForwardShuffle(src, dst, srcEnd, eq1, lanes, 3 * count10, ent[0], input, output) == true)
+            return true;
+
         if ((_pCtx != nullptr) && (dt == Global::UNDEFINED))
             _pCtx->putInt("dataType", Global::detectSimpleType(3 * count10, histo[0]));
 
@@ -768,7 +853,7 @@ bool FSDCodec::inverseLegacy(const kanzi::byte src[], kanzi::byte dst[], int src
 
 bool FSDCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& output, int count)
 {
-    const int bsVersion = (_pCtx == nullptr) ? 7 : _pCtx->getInt("bsVersion", 7);
+    const int bsVersion = (_pCtx == nullptr) ? 8 : _pCtx->getInt("bsVersion", 8);
 
     if (count == 0)
         return true;
@@ -804,7 +889,12 @@ bool FSDCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
     if ((dist < 1) || ((dist > 4) && (dist != 8) && (dist != 16)))
         return false;
 
-    if ((bsVersion >= 7) ? ((modeValue & ~3) != 0) : (modeValue > 1))
+    if ((bsVersion >= 7) ? ((modeValue & ((bsVersion >= 8) ? ~7 : ~3)) != 0) : (modeValue > 1))
+        return false;
+
+    const bool shuffled = (modeValue & 4) != 0;
+
+    if ((shuffled == true) && ((mode != SHUFFLE_CODING) || ((dist != 2) && (dist != 4) && (dist != 8))))
         return false;
 
     const int dataLength = count - 2;
@@ -829,7 +919,19 @@ bool FSDCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
         const int bucketLength = 1 << 15;
         const int tileLength = dist * bucketLength;
 
-        if (coding == DELTA_CODING) {
+        if (shuffled == true) {
+            for (int tileStart = 0; tileStart < dataLength; tileStart += tileLength) {
+                const int tileEnd = tileStart + min(tileLength, dataLength - tileStart);
+
+                for (int lane = 0; lane < dist; lane++) {
+                    const int firstPos = tileStart + lane + ((tileStart == 0) ? dist : 0);
+
+                    for (int pos = firstPos; pos < tileEnd; pos += dist)
+                        dst[pos] = src[srcIdx++];
+                }
+            }
+        }
+        else if (coding == DELTA_CODING) {
             inverseBucketedDelta(src, dst, dataLength, dist, srcIdx);
         }
         else {

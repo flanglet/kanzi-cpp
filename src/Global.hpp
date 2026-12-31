@@ -26,7 +26,7 @@ namespace kanzi {
 
    class Global {
    public:
-       enum DataType { UNDEFINED, TEXT, MULTIMEDIA, EXE, NUMERIC, BASE64, DNA, BIN, UTF8, SMALL_ALPHABET, RECORD };
+       enum DataType { UNDEFINED, TEXT, MULTIMEDIA, EXE, NUMERIC, BASE64, DNA, BIN, UTF8, SMALL_ALPHABET, RECORD, PLANAR };
 
        static int stretch(int d); // ln(x / (1 - x))
 

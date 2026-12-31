@@ -46,6 +46,8 @@ namespace kanzi {
 
    private:
        static const int MIN_LENGTH;
+       static const int SHUFFLE_MIN_LENGTH;
+       static const byte SHUFFLE_CODING;
        static const byte ESCAPE_TOKEN;
        static const byte DELTA_CODING;
        static const byte XOR_CODING;
@@ -60,7 +62,12 @@ namespace kanzi {
        static uint64 zigzagSwar64(uint64 a, uint64 b);
        static uint64 unzigzagSwar64(uint64 v);
        static uint64 addBytesSwar64(uint64 a, uint64 b);
-       static void sampleHistograms(const byte src[], int count10, int count5, uint histo[7][256]);
+       static void sampleHistograms(const byte src[], int count10, int count5, uint histo[7][256], uint lanes[8][256]);
+       static int findShuffleDistance(const uint lanes[8][256], int total, int ent0);
+       bool tryForwardShuffle(const byte src[], byte dst[], int srcEnd, uint eq1,
+                              const uint lanes[8][256], int total, int ent0,
+                              SliceArray<byte>& input, SliceArray<byte>& output);
+       template <bool Delta>
        static void forwardBucketed(const byte src[], byte dst[], int srcEnd, int dist, int& dstIdx);
        static void inverseBucketedDelta(const byte src[], byte dst[], int dataLength, int dist, int& srcIdx);
        static bool inverseLegacy(const byte src[], byte dst[], int srcEnd, int dstEnd,
