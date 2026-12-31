@@ -532,20 +532,14 @@ bool FSDCodec::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
 
     const kanzi::byte* src = &input._array[input._index];
     kanzi::byte* dst = &output._array[output._index];
-    uint magic = Magic::getType(src);
+    const uint magic = Magic::getType(src);
 
-    // Skip detection except for a few candidate types
-    switch (magic) {
-        case Magic::BMP_MAGIC:
-        case Magic::RIFF_MAGIC:
-        case Magic::PBM_MAGIC:
-        case Magic::PGM_MAGIC:
-        case Magic::PPM_MAGIC:
-        case Magic::NO_MAGIC:
-           break;
-        default:
-           return false;
-    }
+    // Skip already compressed or non-multimedia known formats
+    if (Magic::isCompressed(magic) == true)
+        return false;
+
+    if ((magic != Magic::NO_MAGIC) && (Magic::isMultimedia(magic) == false))
+        return false;
 
     const int srcEnd = count;
     const int count10 = count / 10;

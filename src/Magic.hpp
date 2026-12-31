@@ -46,8 +46,8 @@ namespace kanzi
 
        static const uint BZIP2_MAGIC = 0x425A68;
        static const uint MP3_ID3_MAGIC = 0x494433;
+       static const uint GZIP_MAGIC = 0x1F8B08;
 
-       static const uint GZIP_MAGIC = 0x1F8B;
        static const uint BMP_MAGIC = 0x424D;
        static const uint WIN_MAGIC = 0x4D5A;
        static const uint PBM_MAGIC = 0x5034; // bin only
@@ -74,17 +74,15 @@ namespace kanzi
             XZ_MAGIC, KNZ_MAGIC, RAR_MAGIC
         };
 
-        static const uint KEYS16[3] = {
-            GZIP_MAGIC, BMP_MAGIC, WIN_MAGIC
-        };
-
         const uint key = uint(BigEndian::readInt32(&src[0]));
 
         if ((key & ~0x0F) == JPG_MAGIC)
             return key;
 
-        if (((key >> 8) == BZIP2_MAGIC)  || ((key >> 8) == MP3_ID3_MAGIC))
-            return key >> 8;
+        const uint key24 = key >> 8;
+
+        if ((key24 == BZIP2_MAGIC) || (key24 == MP3_ID3_MAGIC) || (key24 == GZIP_MAGIC))
+            return key24;
 
         const int n = sizeof(KEYS32) / sizeof(uint);
 
@@ -95,10 +93,8 @@ namespace kanzi
 
         const uint key16 = key >> 16;
 
-        for (int i = 0; i < 3; i++) {
-            if (key16 == KEYS16[i])
-                return key16;
-        }
+        if ((key16 == BMP_MAGIC) || (key16 == WIN_MAGIC))
+            return key16;
 
         if ((key16 == PBM_MAGIC) || (key16 == PGM_MAGIC) || (key16 == PPM_MAGIC)) {
             const uint subkey = (key >> 8) & 0xFF;
