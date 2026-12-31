@@ -336,7 +336,10 @@ bool RLT::forward(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& outpu
 
     input._index += srcIdx;
     output._index += dstIdx;
-    const int maxDst = (srcIdx >= 1024) ? (srcIdx - (srcIdx >> 10)) : srcIdx;
+    // Require a stronger reduction (>= 3.1%) when every byte value is present so
+    // literal escape pairs do not hurt downstream compression on binary/multimedia blocks.
+    const int shift = (hasEscape == true) ? 5 : 10;
+    const int maxDst = (srcIdx >= 1024) ? (srcIdx - (srcIdx >> shift)) : srcIdx;
     return res && (dstIdx < maxDst);
 }
 
