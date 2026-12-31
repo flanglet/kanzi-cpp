@@ -31,7 +31,6 @@ limitations under the License.
 #include "FSDCodec.hpp"
 #include "LZCodec.hpp"
 #include "NullTransform.hpp"
-#include "RecordCodec.hpp"
 #include "ROLZCodec.hpp"
 #include "RLT.hpp"
 #include "SBRT.hpp"
@@ -72,7 +71,7 @@ namespace kanzi {
             LZF_TYPE = 20, // Lempel Ziv Fast
             LZPX_TYPE = 21, // Lempel Ziv Predict Extra
             FRZRLT_TYPE = 22, // Fused Rank Zero Run Length
-            REC_TYPE = 23, // Record Transform
+            RESERVED6 = 23, // Record Transform
             RESERVED7 = 24, // Reserved
             RESERVED8 = 25, // Reserved
             RESERVED9 = 26, // Reserved
@@ -175,9 +174,6 @@ namespace kanzi {
 
         if (name == "FRZRLT")
             return FRZRLT_TYPE;
-
-        if (name == "REC")
-            return REC_TYPE;
 
         if (name == "RLT")
             return RLT_TYPE;
@@ -340,9 +336,6 @@ namespace kanzi {
         case FRZRLT_TYPE:
             return new FRZRLT(ctx);
 
-        case REC_TYPE:
-            return new RecordCodec(ctx);
-
         case RLT_TYPE:
             return new RLT(ctx);
 
@@ -434,9 +427,6 @@ namespace kanzi {
 
         case FRZRLT_TYPE:
             return "FRZRLT";
-
-        case REC_TYPE:
-            return "REC";
 
         case RLT_TYPE:
             return "RLT";
