@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+#include <cstring>
 #include <stdexcept>
 
 #include "../Global.hpp"
@@ -621,9 +622,21 @@ kanzi::byte EXECodec::detectType(const kanzi::byte src[], int count, int& codeSt
     if (count <= 0)
         return NOT_EXE | kanzi::byte(Global::UNDEFINED);
 
+    uint histo[256] = { 0 };
+
+    // The opcode scan skips bytes after an x86 0x0F prefix. Without that prefix,
+    // a plain histogram preserves the data type passed to subsequent transforms.
+    // If either 0x00 or 0xFF is absent, its minimum frequency cannot be met.
+    if ((count >= 16384) &&
+        (memchr(&src[codeStart], 0x0F, size_t(codeEnd - codeStart)) == nullptr) &&
+        ((memchr(&src[codeStart], 0, size_t(codeEnd - codeStart)) == nullptr) ||
+         (memchr(&src[codeStart], 0xFF, size_t(codeEnd - codeStart)) == nullptr))) {
+        Global::computeHistogram(&src[codeStart], codeEnd - codeStart, histo);
+        return NOT_EXE | kanzi::byte(Global::detectSimpleType(count, histo));
+    }
+
     int jumpsX86 = 0;
     int jumpsARM64 = 0;
-    uint histo[256] = { 0 };
 
     for (int i = codeStart; i < codeEnd; i++) {
         // Process ordinary aligned bytes together while preserving the scalar
