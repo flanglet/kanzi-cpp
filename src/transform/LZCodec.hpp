@@ -220,10 +220,14 @@ namespace kanzi {
     // Meant to be used without entropy stage
     class LZFCodec FINAL : public Transform<byte> {
     public:
-        LZFCodec() : _hashes(nullptr), _hashSize(0) {}
-        LZFCodec(Context&) : _hashes(nullptr), _hashSize(0) {}
+        LZFCodec() : _hashes(nullptr), _shortHashes(nullptr), _hashSize(0), _shortHashSize(0) {}
+        LZFCodec(Context&) : _hashes(nullptr), _shortHashes(nullptr), _hashSize(0), _shortHashSize(0) {}
 
-        ~LZFCodec() { delete[] _hashes; }
+        ~LZFCodec()
+        {
+            delete[] _hashes;
+            delete[] _shortHashes;
+        }
 
         bool forward(SliceArray<byte>& input, SliceArray<byte>& output, int count);
         bool inverse(SliceArray<byte>& input, SliceArray<byte>& output, int count);
@@ -235,6 +239,7 @@ namespace kanzi {
 
     private:
         static const uint HASH_LOG;
+        static const uint SHORT_HASH_LOG;
         static const int MIN_MATCH;
         static const int MIN_DISTANCE;
         static const int MAX_DISTANCE;
@@ -246,13 +251,23 @@ namespace kanzi {
         static const uint32 TAG_MASK;
 
         int32* _hashes;
+        int32* _shortHashes;
         int _hashSize;
+        int _shortHashSize;
 
         template <bool USE_TAG, uint FIXED_LOG>
-        static int forwardLoop(int32* hashes, const byte* src, byte* dst, int count, uint hashLog);
-        template <bool USE_TAG>
+        static int forwardLoop(int32* hashes, int32* shortHashes, const byte* src, byte* dst,
+                               int count, uint hashLog, uint shortLog);
+        template <bool FUSED_REP1>
+        static bool inverseLoop(const byte* src, int count, byte* dst, int size,
+                                int minMatch, int maxDistance);
+        template <bool USE_TAG, bool SHORT>
         static void storeHash(int32* hashes, uint64 value, uint hashShift, uint tagShift, int pos);
+        template <bool USE_TAG, bool SHORT>
+        static int probeHash(const int32* hashes, uint64 value, uint hashShift, uint tagShift,
+                             int pos, uint32& idx, int32& storeVal, bool& tagOk);
         static uint64 hashProduct(uint64 value);
+        static uint64 hash4Product(uint64 value);
         static bool equals6(uint64 value, const byte* p);
         static int findMatch(const byte src[], int pos, int ref, int limit);
         static int writeLength(byte dst[], int length);
@@ -291,6 +306,16 @@ namespace kanzi {
 #else
         const uint64 mult = (uint64(0xCF1BBCDCU) << 32) | uint64(0xB7A56463U);
         return (value << 16) * mult;
+#endif
+    }
+
+    inline uint64 LZFCodec::hash4Product(uint64 value)
+    {
+#if (__cplusplus >= 201103L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 201103L)
+        return (value << 32) * uint64(0xCF1BBCDCB7A56463ULL);
+#else
+        const uint64 mult = (uint64(0xCF1BBCDCU) << 32) | uint64(0xB7A56463U);
+        return (value << 32) * mult;
 #endif
     }
 

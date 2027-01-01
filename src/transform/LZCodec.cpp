@@ -1471,12 +1471,13 @@ bool LZPCodec::inverse(SliceArray<kanzi::byte>& input, SliceArray<kanzi::byte>& 
 
 
 const uint LZFCodec::HASH_LOG = 18;
-const int LZFCodec::MIN_MATCH = 6;
+const uint LZFCodec::SHORT_HASH_LOG = 15;
+const int LZFCodec::MIN_MATCH = 4;
 const int LZFCodec::MIN_DISTANCE = 8;
 const int LZFCodec::MAX_DISTANCE = (1 << 26) - 2;
 const int LZFCodec::MAX_MATCH = 65793;
 const int LZFCodec::TAIL = 18;
-const int LZFCodec::MIN_BLOCK_LENGTH = LZFCodec::MIN_MATCH + LZFCodec::TAIL;
+const int LZFCodec::MIN_BLOCK_LENGTH = 6 + LZFCodec::TAIL;
 // With 8 tag bits in 32-bit _hashes[], storing (pos + 1) fits up to 2^24 - 1.
 // Since anchor <= count - TAIL (count - 18), blocks up to 16 MiB never overflow.
 const int LZFCodec::MAX_TAGGED_BLOCK = 1 << 24;
@@ -1484,33 +1485,65 @@ const uint32 LZFCodec::POS_MASK = 0x00FFFFFFU;
 const uint32 LZFCodec::TAG_MASK = 0xFF000000U;
 
 
-template <bool USE_TAG>
+template <bool USE_TAG, bool SHORT>
 inline void LZFCodec::storeHash(int32* hashes, uint64 value, uint hashShift, uint tagShift, int pos)
 {
+    const uint64 prod = SHORT ? hash4Product(value) : hashProduct(value);
+
     if (USE_TAG) {
-        const uint64 prod = hashProduct(value);
         const uint32 tag = uint32(prod >> tagShift) & TAG_MASK;
         hashes[uint32(prod >> hashShift)] = int32(tag | uint32(pos + 1));
     }
     else {
-        hashes[uint32(hashProduct(value) >> hashShift)] = pos;
+        hashes[uint32(prod >> hashShift)] = pos;
     }
+}
+
+
+// Look up the previous position stored for the 4-byte (SHORT) or 6-byte prefix in 'value'.
+// Also returns the bucket index ('idx'), the value to write back ('storeVal'), and whether
+// the stored 8-bit hash tag matches ('tagOk') so misses skip reading 'src'.
+template <bool USE_TAG, bool SHORT>
+inline int LZFCodec::probeHash(const int32* hashes, uint64 value, uint hashShift, uint tagShift,
+                               int pos, uint32& idx, int32& storeVal, bool& tagOk)
+{
+    const uint64 prod = SHORT ? hash4Product(value) : hashProduct(value);
+    idx = uint32(prod >> hashShift);
+
+    if (USE_TAG) {
+        const uint32 tag = uint32(prod >> tagShift) & TAG_MASK;
+        const uint32 entry = uint32(hashes[idx]);
+        tagOk = ((entry & TAG_MASK) == tag);
+        // Empty slot is 0, so (0 & POS_MASK) - 1 yields -1 without a branch.
+        storeVal = int32(tag | uint32(pos + 1));
+        return int(entry & POS_MASK) - 1;
+    }
+
+    tagOk = true;
+    storeVal = pos;
+    return hashes[idx];
 }
 
 
 // FIXED_LOG != 0 specializes the common hashLog == HASH_LOG path so x86-64 uses
 // immediate shifts instead of reloading %cl for variable shifts.
 template <bool USE_TAG, uint FIXED_LOG>
-int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, uint hashLog)
+int LZFCodec::forwardLoop(int32* hashes, int32* shortHashes, const byte* src, byte* dst,
+                          int count, uint hashLog, uint shortLog)
 {
     const uint hl = (FIXED_LOG != 0) ? FIXED_LOG : hashLog;
+    const uint sl = (FIXED_LOG != 0) ? SHORT_HASH_LOG : shortLog;
     const int srcEnd = count - TAIL;
     const int hashSize = 1 << hl;
+    const int shortSize = 1 << sl;
     const int maxDistance = (srcEnd < 4 * 262144) ? 262151 : MAX_DISTANCE;
     const uint hashShift = 64 - hl;
     const uint tagShift = 32 - hl;
+    const uint shortShift = 64 - sl;
+    const uint shortTagShift = 32 - sl;
 
     memset(hashes, USE_TAG ? 0x00 : 0xFF, size_t(hashSize) * sizeof(int32));
+    memset(shortHashes, USE_TAG ? 0x00 : 0xFF, size_t(shortSize) * sizeof(int32));
     int pos = 0;
     int anchor = 0;
     int encoded = 5;
@@ -1518,44 +1551,40 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
     int repStreak = 0;
     int misses = 0;
 
-    while (pos < srcEnd - MIN_MATCH) {
+    while (pos < srcEnd - 6) {
         int ref = -1;
+        int length = 0;
         const int startPos = pos;
         const uint64 currentWord = uint64(LittleEndian::readLong64(&src[pos]));
         uint32 h;
-        int candidate;
         bool tagOk0 = true;
         int32 store0;
-
-        if (USE_TAG) {
-            const uint64 prod0 = hashProduct(currentWord);
-            h = uint32(prod0 >> hashShift);
-            const uint32 tag0 = uint32(prod0 >> tagShift) & TAG_MASK;
-            const uint32 entry0 = uint32(hashes[h]);
-            tagOk0 = ((entry0 & TAG_MASK) == tag0);
-            // Empty slot is 0, so (0 & POS_MASK) - 1 yields -1 without a branch.
-            candidate = int(entry0 & POS_MASK) - 1;
-            store0 = int32(tag0 | uint32(pos + 1));
-        }
-        else {
-            h = uint32(hashProduct(currentWord) >> hashShift);
-            candidate = hashes[h];
-            store0 = pos;
-        }
+        const int candidate = probeHash<USE_TAG, false>(hashes, currentWord, hashShift, tagShift, pos, h, store0, tagOk0);
 
         const int pos1 = startPos + 1;
         const uint64 nextWord = currentWord >> 8;
-        const int refAtPos1 = pos1 - repeat;
-        bool matchAtPos1 = (repeat >= MIN_DISTANCE) && (repeat <= pos1) &&
-            equals6(nextWord, &src[refAtPos1]);
+        bool isRepeat = false;
+        bool matchAtPos1 = false;
+        // Use the pos+1 bound for both searches to avoid recomputing it.
+        const int remaining = srcEnd - startPos;
+        const int maxMatch = (std::min)(remaining - 1, int(MAX_MATCH));
 
-        // Try only the repeat distance at the next position before the current hash.
-        if (matchAtPos1 == true) {
+        // Try the repeat distance at the current and next positions before hash lookups.
+        if ((repeat >= MIN_DISTANCE) && (repeat <= startPos) && KANZI_MEM_EQ4(&src[startPos], &src[startPos - repeat])) {
+            if (pos - candidate >= MIN_DISTANCE)
+                hashes[h] = store0;
+
+            ref = startPos - repeat;
+            isRepeat = true;
+        }
+        else if ((repeat >= MIN_DISTANCE) && (repeat <= pos1) && KANZI_MEM_EQ4(&src[pos1], &src[pos1 - repeat])) {
             if (pos - candidate >= MIN_DISTANCE)
                 hashes[h] = store0;
 
             pos = pos1;
-            ref = refAtPos1;
+            ref = pos1 - repeat;
+            isRepeat = true;
+            matchAtPos1 = true;
         }
         else {
             const int candidateDistance = pos - candidate;
@@ -1570,6 +1599,29 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             else if (candidateDistance >= MIN_DISTANCE) {
                 hashes[h] = store0;
                 ref = candidate;
+                length = 6 + findMatchForward<true>(src, pos + 6, ref + 6, maxMatch - 6);
+            }
+
+            // Fall back to the smaller 4-byte hash table when the 6-byte table misses.
+            if (ref < 0) {
+                uint32 hs;
+                bool tagOkS = true;
+                int32 storeS;
+                const int candS = probeHash<USE_TAG, true>(shortHashes, currentWord, shortShift, shortTagShift, pos, hs, storeS, tagOkS);
+                const int distS = pos - candS;
+                const bool hitS = (tagOkS == true) && (candS >= 0) && (distS <= maxDistance) &&
+                    KANZI_MEM_EQ4(&src[pos], &src[candS]);
+
+                if (hitS == false) {
+                    shortHashes[hs] = storeS;
+                }
+                else if (distS >= MIN_DISTANCE) {
+                    shortHashes[hs] = storeS;
+
+                    // A 3-byte distance token takes 4 bytes, so require at least 5 matching bytes.
+                    if ((distS < 262152) || (src[pos + 4] == src[candS + 4]))
+                        ref = candS;
+                }
             }
 
             if (ref < 0) {
@@ -1580,11 +1632,8 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             }
         }
 
-        // Use the pos+1 bound for both searches to avoid recomputing it.
-        const int remaining = srcEnd - startPos;
-        const int maxMatch = (std::min)(remaining - 1, int(MAX_MATCH));
-
-        int length = findMatch(src, pos, ref, maxMatch);
+        if (length == 0)
+            length = findMatch(src, pos, ref, maxMatch);
 
         // If startPos also has a valid hash candidate, prefer it when it yields a longer match.
         if (matchAtPos1 == true) {
@@ -1593,75 +1642,86 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
             if ((tagOk0 == true) && (candidate >= 0) && (candidateDistance >= MIN_DISTANCE) && (candidateDistance <= maxDistance) &&
                 KANZI_MEM_EQ4(&src[startPos + length - 3], &src[candidate + length - 3]) &&
                 equals6(currentWord, &src[candidate])) {
-                const int length0 = findMatch(src, startPos, candidate, maxMatch);
+                const int length0 = 6 + findMatchForward<true>(src, startPos + 6, candidate + 6, maxMatch - 6);
 
                 if (length0 > length + 1) {
                     pos = startPos;
                     ref = candidate;
                     length = length0;
+                    isRepeat = false;
                     matchAtPos1 = false;
                 }
             }
         }
 
-        // Probe the next position and prefer an equally long match there,
-        // since it reaches one byte farther. Keep the mandatory literal tail.
+        // Probe the next position (6-byte table first, then 4-byte table) and prefer
+        // a competing match that justifies any extra distance or literal-header bytes.
         if (length < remaining) {
             uint32 h1;
-            int candidate1;
             bool tagOk1 = true;
             int32 store1;
-
-            if (USE_TAG) {
-                const uint64 prod1 = hashProduct(nextWord);
-                h1 = uint32(prod1 >> hashShift);
-                const uint32 tag1 = uint32(prod1 >> tagShift) & TAG_MASK;
-                const uint32 entry1 = uint32(hashes[h1]);
-                tagOk1 = ((entry1 & TAG_MASK) == tag1);
-                candidate1 = int(entry1 & POS_MASK) - 1;
-                store1 = int32(tag1 | uint32(pos1 + 1));
-            }
-            else {
-                h1 = uint32(hashProduct(nextWord) >> hashShift);
-                candidate1 = hashes[h1];
-                store1 = pos1;
-            }
-
+            const int candidate1 = probeHash<USE_TAG, false>(hashes, nextWord, hashShift, tagShift, pos1, h1, store1, tagOk1);
             const int candidateDistance1 = pos1 - candidate1;
 
             // Hash entries always refer to previously scanned positions.
             const bool prefixMatch1 = (tagOk1 == true) && (candidate1 >= 0) && (candidateDistance1 <= maxDistance) &&
                 equals6(nextWord, &src[candidate1]);
+            int bestC1 = -1;
 
             if (candidateDistance1 >= MIN_DISTANCE) {
                 hashes[h1] = store1;
 
                 // Test the last four bytes before extending a competing match.
                 if ((prefixMatch1 == true) &&
-                    KANZI_MEM_EQ4(&src[pos1 + length - 3], &src[candidate1 + length - 3])) {
-                    const int length1 = findMatch(src, pos1, candidate1, maxMatch);
-                    bool take1 = (length1 > length + 3);
-
-                    if (!take1) {
-                        const uint32 v0 = uint32((pos - ref) - MIN_DISTANCE);
-                        const int w0 = (matchAtPos1 == true) ? 0 : ((v0 < 1024) ? 1 : ((v0 < 262144) ? 2 : 3));
-                        const uint32 v1 = uint32(candidateDistance1 - MIN_DISTANCE);
-                        const int w1 = (candidateDistance1 == repeat) ? 0 : ((v1 < 1024) ? 1 : ((v1 < 262144) ? 2 : 3));
-                        const int penalty = (w1 > w0 ? w1 - w0 : 0) + int((pos == anchor) && !matchAtPos1);
-                        take1 = (length1 > length + penalty);
-                    }
-
-                    if (take1) {
-                        pos = pos1;
-                        ref = candidate1;
-                        length = length1;
-                    }
-                }
+                    KANZI_MEM_EQ4(&src[pos1 + length - 3], &src[candidate1 + length - 3]))
+                    bestC1 = candidate1;
             }
             else if (prefixMatch1 == false) {
                 // Keep a matching candidate while it is too close to encode;
                 // later positions may use it once its distance reaches MIN_DISTANCE.
                 hashes[h1] = store1;
+            }
+
+            if (bestC1 < 0) {
+                uint32 hs1;
+                bool tagOkS1 = true;
+                int32 storeS1;
+                const int candS1 = probeHash<USE_TAG, true>(shortHashes, nextWord, shortShift, shortTagShift, pos1, hs1, storeS1, tagOkS1);
+                const int distS1 = pos1 - candS1;
+                const bool hitS1 = (tagOkS1 == true) && (candS1 >= 0) && (distS1 <= maxDistance) &&
+                    KANZI_MEM_EQ4(&src[pos1], &src[candS1]);
+
+                if (distS1 >= MIN_DISTANCE) {
+                    shortHashes[hs1] = storeS1;
+
+                    if ((hitS1 == true) &&
+                        KANZI_MEM_EQ4(&src[pos1 + length - 3], &src[candS1 + length - 3]))
+                        bestC1 = candS1;
+                }
+                else if (hitS1 == false) {
+                    shortHashes[hs1] = storeS1;
+                }
+            }
+
+            if (bestC1 >= 0) {
+                const int length1 = findMatch(src, pos1, bestC1, maxMatch);
+                bool take1 = (length1 > length + 3);
+
+                if (take1 == false) {
+                    const uint32 v0 = uint32((pos - ref) - MIN_DISTANCE);
+                    const int w0 = (isRepeat == true) ? 0 : ((v0 < 1024) ? 1 : ((v0 < 262144) ? 2 : 3));
+                    const int d1 = pos1 - bestC1;
+                    const uint32 v1 = uint32(d1 - MIN_DISTANCE);
+                    const int w1 = (d1 == repeat) ? 0 : ((v1 < 1024) ? 1 : ((v1 < 262144) ? 2 : 3));
+                    const int penalty = (w1 > w0 ? w1 - w0 : 0) + int((pos == anchor) && !matchAtPos1);
+                    take1 = (length1 > length + penalty);
+                }
+
+                if (take1 == true) {
+                    pos = pos1;
+                    ref = bestC1;
+                    length = length1;
+                }
             }
         }
 
@@ -1674,59 +1734,68 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
         const int literals = pos - anchor;
 
         // Token bits    Meaning
-        // 0011MMMM      Repeat-distance match.
-        // 00LLLLLL      For tokens 0x00..0x2E, literal count = LLLLLL + 1 (1..47 bytes).
-        //               Token 0x2F is followed by an encoded length N for 48 + N literals.
+        // 000LLLLL      For tokens 0x00..0x1E, literal count = LLLLL + 1 (1..31 bytes).
+        //               Token 0x1F is followed by an encoded length N for 32 + N literals.
+        // 0010MMMM      Repeat-distance match.
+        // 0011MMMM      1 literal byte followed immediately by a repeat-distance match.
         // FFDDMMMM      Explicit-distance match (FF=01,10,11); FF selects
         //               1-3 distance bytes and DD holds the low two bits of (distance - 8).
-        if (literals > 0) {
-            if (literals <= 16) {
-                dst[encoded] = byte(literals - 1);
-                KANZI_MEM_CP16(&dst[encoded + 1], &src[anchor]);
-                encoded += literals + 1;
-            }
-            else {
-                if (literals < 48) {
-                    dst[encoded++] = byte(literals - 1);
-                }
-                else {
-                    if (KANZI_UNLIKELY(literals >= (1 << 24)))
-                        return 0;
-
-                    dst[encoded++] = byte(0x2F);
-                    encoded += writeLength(&dst[encoded], literals - 48);
-                }
-
-                for (int i = 0; i < literals; i += 16)
-                    KANZI_MEM_CP16(&dst[encoded + i], &src[anchor + i]);
-
-                encoded += literals;
-            }
-        }
-
-        // For either match type, MMMM=0..14 means length 6..20; MMMM=15
-        // adds an extension for (length - 21).
+        // For either match type, MMMM=0..14 means length 4..18; MMMM=15
+        // adds an extension for (length - 19).
         const int lenExtra = length - MIN_MATCH;
         const int lenNibble = (lenExtra < 15) ? lenExtra : 15;
         const int distance = pos - ref;
 
-        if (distance == repeat) {
-            // Repeat match token 0011MMMM: reuse the last match distance.
-            // The fixed prefix is a type marker, not encoded distance bits.
+        if ((literals == 1) && (distance == repeat)) {
+            // Fused 1-literal + repeat match token 0011MMMM.
             dst[encoded++] = byte(0x30 | lenNibble);
+            dst[encoded++] = src[anchor];
             repStreak++;
         }
         else {
-            // Pack (distance - 8): low two bits in DD, remaining bits in
-            // 1/2/3 little-endian bytes. One byte covers distances 8..1031;
-            // two cover 1032..262151; larger distances use three bytes.
-            const uint32 value = uint32(distance - MIN_DISTANCE);
-            const int width = (value < 1024) ? 1 : ((value < 262144) ? 2 : 3);
-            const uint32 packed = ((value >> 2) << 8) | uint32((width << 6) | ((value & 3) << 4) | lenNibble);
-            LittleEndian::writeInt32(&dst[encoded], int32(packed));
-            encoded += width + 1;
-            repeat = distance;
-            repStreak = 0;
+            if (literals > 0) {
+                if (literals <= 16) {
+                    dst[encoded] = byte(literals - 1);
+                    KANZI_MEM_CP16(&dst[encoded + 1], &src[anchor]);
+                    encoded += literals + 1;
+                }
+                else {
+                    if (literals < 32) {
+                        dst[encoded++] = byte(literals - 1);
+                    }
+                    else {
+                        if (KANZI_UNLIKELY(literals >= (1 << 24)))
+                            return 0;
+
+                        dst[encoded++] = byte(0x1F);
+                        encoded += writeLength(&dst[encoded], literals - 32);
+                    }
+
+                    for (int i = 0; i < literals; i += 16)
+                        KANZI_MEM_CP16(&dst[encoded + i], &src[anchor + i]);
+
+                    encoded += literals;
+                }
+            }
+
+            if (distance == repeat) {
+                // Repeat match token 0010MMMM: reuse the last match distance.
+                // The fixed prefix is a type marker, not encoded distance bits.
+                dst[encoded++] = byte(0x20 | lenNibble);
+                repStreak++;
+            }
+            else {
+                // Pack (distance - 8): low two bits in DD, remaining bits in
+                // 1/2/3 little-endian bytes. One byte covers distances 8..1031;
+                // two cover 1032..262151; larger distances use three bytes.
+                const uint32 value = uint32(distance - MIN_DISTANCE);
+                const int width = (value < 1024) ? 1 : ((value < 262144) ? 2 : 3);
+                const uint32 packed = ((value >> 2) << 8) | uint32((width << 6) | ((value & 3) << 4) | lenNibble);
+                LittleEndian::writeInt32(&dst[encoded], int32(packed));
+                encoded += width + 1;
+                repeat = distance;
+                repStreak = 0;
+            }
         }
 
         encoded += (lenNibble == 15) ? writeLength(&dst[encoded], lenExtra - 15) : 0;
@@ -1734,28 +1803,38 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
 
         if (repStreak <= 2) {
             const uint64 startWord = uint64(LittleEndian::readLong64(&src[pos + 2]));
-            storeHash<USE_TAG>(hashes, startWord, hashShift, tagShift, pos + 2);
-            storeHash<USE_TAG>(hashes, startWord >> 8, hashShift, tagShift, pos + 3);
-            storeHash<USE_TAG>(hashes, startWord >> 16, hashShift, tagShift, pos + 4);
+            storeHash<USE_TAG, false>(hashes, startWord, hashShift, tagShift, pos + 2);
+            storeHash<USE_TAG, true>(shortHashes, startWord, shortShift, shortTagShift, pos + 2);
+
+            if (length >= 6) {
+                storeHash<USE_TAG, false>(hashes, startWord >> 8, hashShift, tagShift, pos + 3);
+                storeHash<USE_TAG, false>(hashes, startWord >> 16, hashShift, tagShift, pos + 4);
+            }
 
             if (length > 24) {
                 const int step = 6 + (length >> 4);
 
-                for (int p = pos + 6; p < anchor - 4; p += step)
-                    storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[p])), hashShift, tagShift, p);
+                for (int p = pos + 6; p < anchor - 4; p += step) {
+                    const uint64 w = uint64(LittleEndian::readLong64(&src[p]));
+                    storeHash<USE_TAG, false>(hashes, w, hashShift, tagShift, p);
+                    storeHash<USE_TAG, true>(shortHashes, w, shortShift, shortTagShift, p);
+                }
             }
 
             const uint64 tailWord = uint64(LittleEndian::readLong64(&src[anchor - 4]));
-            storeHash<USE_TAG>(hashes, tailWord, hashShift, tagShift, anchor - 4);
-            storeHash<USE_TAG>(hashes, tailWord >> 8, hashShift, tagShift, anchor - 3);
-            storeHash<USE_TAG>(hashes, tailWord >> 16, hashShift, tagShift, anchor - 2);
-            storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[anchor - 1])), hashShift, tagShift, anchor - 1);
+            storeHash<USE_TAG, false>(hashes, tailWord, hashShift, tagShift, anchor - 4);
+            storeHash<USE_TAG, false>(hashes, tailWord >> 8, hashShift, tagShift, anchor - 3);
+            storeHash<USE_TAG, false>(hashes, tailWord >> 16, hashShift, tagShift, anchor - 2);
+            const uint64 w1 = uint64(LittleEndian::readLong64(&src[anchor - 1]));
+            storeHash<USE_TAG, false>(hashes, w1, hashShift, tagShift, anchor - 1);
+            storeHash<USE_TAG, true>(shortHashes, tailWord >> 16, shortShift, shortTagShift, anchor - 2);
+            storeHash<USE_TAG, true>(shortHashes, w1, shortShift, shortTagShift, anchor - 1);
         }
         else if (length > 24) {
             const int step = 6 + (length >> 4);
 
             for (int p = pos + 2; p < anchor; p += step)
-                storeHash<USE_TAG>(hashes, uint64(LittleEndian::readLong64(&src[p])), hashShift, tagShift, p);
+                storeHash<USE_TAG, false>(hashes, uint64(LittleEndian::readLong64(&src[p])), hashShift, tagShift, p);
         }
 
         pos = anchor;
@@ -1764,15 +1843,15 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
 
     const int literals = count - anchor;
 
-    if (literals < 48) {
+    if (literals < 32) {
         dst[encoded++] = byte(literals - 1);
     }
     else {
         if (KANZI_UNLIKELY(literals >= (1 << 24)))
             return 0;
 
-        dst[encoded++] = byte(0x2F);
-        encoded += writeLength(&dst[encoded], literals - 48);
+        dst[encoded++] = byte(0x1F);
+        encoded += writeLength(&dst[encoded], literals - 32);
     }
 
     memcpy(&dst[encoded], &src[anchor], size_t(literals));
@@ -1782,7 +1861,7 @@ int LZFCodec::forwardLoop(int32* hashes, const byte* src, byte* dst, int count, 
         return 0;
 
     LittleEndian::writeInt32(dst, count);
-    dst[4] = byte(((MIN_MATCH - 2) << 1) | (maxDistance == MAX_DISTANCE ? 1 : 0));
+    dst[4] = byte(0x20 | ((MIN_MATCH - 2) << 1) | (maxDistance == MAX_DISTANCE ? 1 : 0));
     return encoded;
 }
 
@@ -1811,13 +1890,20 @@ bool LZFCodec::forward(SliceArray<byte>& input, SliceArray<byte>& output, int co
     const byte* src = &input._array[input._index];
     byte* dst = &output._array[output._index];
     uint hashLog = HASH_LOG;
+    uint shortLog = SHORT_HASH_LOG;
 
-    if (count <= 2048)
+    if (count <= 2048) {
         hashLog = 12;
-    else if (count <= 16384)
+        shortLog = 11;
+    }
+    else if (count <= 16384) {
         hashLog = 15;
-    else if (count <= 131072)
+        shortLog = 13;
+    }
+    else if (count <= 131072) {
         hashLog = 17;
+        shortLog = 14;
+    }
 
     const int hashSize = 1 << hashLog;
 
@@ -1828,12 +1914,21 @@ bool LZFCodec::forward(SliceArray<byte>& input, SliceArray<byte>& output, int co
         _hashSize = hashSize;
     }
 
+    const int shortSize = 1 << shortLog;
+
+    if (_shortHashSize < shortSize) {
+        int32* shortHashes = new int32[shortSize];
+        delete[] _shortHashes;
+        _shortHashes = shortHashes;
+        _shortHashSize = shortSize;
+    }
+
     // count > MAX_TAGGED_BLOCK (> 16 MiB) always uses hashLog == HASH_LOG.
     const int encoded = (count <= MAX_TAGGED_BLOCK)
         ? ((hashLog == HASH_LOG)
-            ? forwardLoop<true, HASH_LOG>(_hashes, src, dst, count, hashLog)
-            : forwardLoop<true, 0>(_hashes, src, dst, count, hashLog))
-        : forwardLoop<false, HASH_LOG>(_hashes, src, dst, count, hashLog);
+            ? forwardLoop<true, HASH_LOG>(_hashes, _shortHashes, src, dst, count, hashLog, shortLog)
+            : forwardLoop<true, 0>(_hashes, _shortHashes, src, dst, count, hashLog, shortLog))
+        : forwardLoop<false, HASH_LOG>(_hashes, _shortHashes, src, dst, count, hashLog, shortLog);
 
     if (encoded == 0)
         return false;
@@ -1843,30 +1938,13 @@ bool LZFCodec::forward(SliceArray<byte>& input, SliceArray<byte>& output, int co
     return true;
 }
 
-bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int count)
+template <bool FUSED_REP1>
+bool LZFCodec::inverseLoop(const byte* src, int count, byte* dst, int size,
+                           int minMatch, int maxDistance)
 {
-    if (count == 0)
-        return true;
-
-    if (!SliceArray<byte>::isValid(input) || !SliceArray<byte>::isValid(output) ||
-        (count < 6) || (input._array == output._array) ||
-        (count > input._length - input._index - 4) || (output._length - output._index < 15))
-        return false;
-
-    const byte* src = &input._array[input._index];
-    byte* dst = &output._array[output._index];
-    const int size = LittleEndian::readInt32(src);
-
-    if ((size < 24) || (size > output._length - output._index - 15))
-        return false;
-
-    const int flags = int(src[4]);
-
-    if ((flags & 0xE0) != 0)
-        return false;
-
-    const int minMatch = ((flags >> 1) & 15) + 2;
-    const int maxDistance = (flags & 1) ? MAX_DISTANCE : 262151;
+    const int matchBase = FUSED_REP1 ? 0x20 : 0x30;
+    const int extLitTok = FUSED_REP1 ? 0x1F : 0x2F;
+    const int extLitBase = FUSED_REP1 ? 32 : 48;
     const byte* ip = &src[5];
     const byte* const iend = &src[count];
     byte* op = dst;
@@ -1876,10 +1954,9 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
     int repeat = 0;
 
     while (ip < iend) {
-        // 0011MMMM: repeat; 00LLLLLL (0x00..0x2F): literal run; FFDDMMMM: explicit match.
         int token = int(*ip++);
 
-        if (token >= 0x30) {
+        if (token >= matchBase) {
         do_match:
             // Match token
             int distance = repeat;
@@ -1893,6 +1970,17 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                 const uint32 lowDistance = uint32((token >> 4) & 3);
                 distance = int((value << 2) | lowDistance) + MIN_DISTANCE;
                 ip = &ip[width];
+            }
+            else if (FUSED_REP1) {
+                // 0x20..0x2F: repeat only; 0x30..0x3F: 1 literal byte + repeat.
+                const int lit1 = (token >> 4) & 1;
+
+                if (KANZI_UNLIKELY((lit1 > iend - ip) || (lit1 > oLimit - op)))
+                    return false;
+
+                *op = *ip;
+                op = &op[lit1];
+                ip = &ip[lit1];
             }
 
             int length = token & 15;
@@ -1969,9 +2057,8 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             op = end;
         }
         else {
-            // Literal tokens 0..46 encode lengths 1..47.
-            // Values 48..63 are repeat matches.
-            // Token 0x2F extends from literal length 48.
+            // Standalone literal tokens encode lengths 1..(extLitBase - 1);
+            // extLitTok extends from extLitBase.
             int literals = token + 1;
 
             if ((token < 16) && (oend - op >= 16 + TAIL) && (iend - ip >= 16 + TAIL)) {
@@ -1981,7 +2068,7 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                 // A literal run is normally followed immediately by a match token; skip loop re-dispatch.
                 token = int(*ip++);
 
-                if (KANZI_LIKELY(token >= 0x30))
+                if (KANZI_LIKELY(token >= matchBase))
                     goto do_match;
 
                 literals = token + 1;
@@ -1989,7 +2076,7 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             }
 
         lit_cont:
-            if (token == 0x2F) {
+            if (token == extLitTok) {
                 int extra;
                 int idx = 0;
 
@@ -1997,7 +2084,7 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                     return false;
 
                 ip = &ip[idx];
-                literals = 48 + extra;
+                literals = extLitBase + extra;
             }
 
             if (literals == iend - ip) {
@@ -2005,8 +2092,6 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
                     return false;
 
                 memcpy(op, ip, size_t(literals));
-                input._index += count;
-                output._index += size;
                 return true;
             }
 
@@ -2042,7 +2127,7 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
             if (ip < iend) {
                 token = int(*ip++);
 
-                if (KANZI_LIKELY(token >= 0x30))
+                if (KANZI_LIKELY(token >= matchBase))
                     goto do_match;
 
                 literals = token + 1;
@@ -2052,6 +2137,42 @@ bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int co
     }
 
     return false;
+}
+
+bool LZFCodec::inverse(SliceArray<byte>& input, SliceArray<byte>& output, int count)
+{
+    if (count == 0)
+        return true;
+
+    if (!SliceArray<byte>::isValid(input) || !SliceArray<byte>::isValid(output) ||
+        (count < 6) || (input._array == output._array) ||
+        (count > input._length - input._index - 4) || (output._length - output._index < 15))
+        return false;
+
+    const byte* src = &input._array[input._index];
+    byte* dst = &output._array[output._index];
+    const int size = LittleEndian::readInt32(src);
+
+    if ((size < 24) || (size > output._length - output._index - 15))
+        return false;
+
+    const int flags = int(src[4]);
+
+    if ((flags & 0xC0) != 0)
+        return false;
+
+    const int minMatch = ((flags >> 1) & 15) + 2;
+    const int maxDistance = (flags & 1) ? MAX_DISTANCE : 262151;
+    const bool ok = ((flags & 0x20) != 0)
+        ? inverseLoop<true>(src, count, dst, size, minMatch, maxDistance)
+        : inverseLoop<false>(src, count, dst, size, minMatch, maxDistance);
+
+    if (ok == false)
+        return false;
+
+    input._index += count;
+    output._index += size;
+    return true;
 }
 
 

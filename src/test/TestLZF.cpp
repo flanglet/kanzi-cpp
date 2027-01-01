@@ -50,7 +50,7 @@ static int roundTrip(LZFCodec& codec, const vector<kanzi::byte>& data, bool must
     }
 
     CHECK(input._index == size + offset, "forward input index");
-    CHECK((int(encoded[offset + 4]) & 0xFE) == 0x08, "encoder minimum match");
+    CHECK((int(encoded[offset + 4]) & 0xFE) == 0x24, "encoder flags and minimum match");
     const int count = output._index - offset;
     vector<kanzi::byte> packed(count + offset + 4, kanzi::byte(0));
     memcpy(&packed[offset], &encoded[offset], size_t(count));
@@ -166,7 +166,7 @@ static int wireFixture(int distance, int repeatLength, int minMatch)
     CHECK(input._index == 0 && output._index == 0, "capacity failure moved indexes");
     output._length = int(expected.size()) + 15;
 
-    packed[4] = kanzi::byte(0x20);
+    packed[4] = kanzi::byte(0x40);
     CHECK(!codec.inverse(input, output, count), "reserved header bits accepted");
     packed[4] = kanzi::byte(((minMatch - 2) << 1) | distanceFlag);
     packed[firstMatch] = kanzi::byte(0x30); // Repeat without a prior match.
